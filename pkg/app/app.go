@@ -222,6 +222,13 @@ func New() *cli.App {
 			Value:       500,
 			EnvVars:     []string{"KINE_POLL_BATCH_SIZE"},
 		},
+		&cli.Int64Flag{
+			Name:        "max-request-bytes",
+			Usage:       "Maximum etcd request size in bytes accepted by the gRPC server. Default is 16777216 (16 MiB).",
+			Destination: &config.MaxRequestBytes,
+			Value:       16 * 1024 * 1024,
+			EnvVars:     []string{"KINE_MAX_REQUEST_BYTES"},
+		},
 		&cli.StringFlag{
 			Name:        "peer-bind-address",
 			Usage:       "gRPC listen address (host:port) for the t4 peer WAL-streaming server. Empty means single-node mode. Example: 0.0.0.0:3380.",

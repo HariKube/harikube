@@ -60,6 +60,9 @@ type Config struct {
 	LogFormat                       string
 	PeerConfig                      drivers.PeerConfig
 	S3Config                        drivers.S3Config
+	// MaxRequestBytes is the maximum etcd request size in bytes accepted by the
+	// gRPC server. Zero means etcd's default (embed.DefaultMaxRequestBytes).
+	MaxRequestBytes int64
 }
 
 type ETCDConfig struct {
@@ -267,7 +270,7 @@ func grpcServer(config Config) (*grpc.Server, error) {
 			Timeout: embed.DefaultGRPCKeepAliveTimeout,
 		}),
 		grpc.MaxConcurrentStreams(embed.DefaultMaxConcurrentStreams),
-		grpc.MaxRecvMsgSize(int(embed.DefaultMaxRequestBytes) + grpcOverheadBytes),
+		grpc.MaxRecvMsgSize(maxRecvBytes(config)),
 		grpc.MaxSendMsgSize(maxSendBytes),
 	}
 
@@ -288,6 +291,14 @@ func grpcServer(config Config) (*grpc.Server, error) {
 	}
 
 	return grpc.NewServer(gopts...), nil
+}
+
+func maxRecvBytes(config Config) int {
+	maxRequestBytes := embed.DefaultMaxRequestBytes
+	if config.MaxRequestBytes > 0 {
+		maxRequestBytes = float64(config.MaxRequestBytes)
+	}
+	return int(maxRequestBytes) + grpcOverheadBytes
 }
 
 func unaryStatsInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
