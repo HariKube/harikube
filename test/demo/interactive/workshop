@@ -1,14 +1,23 @@
 # TAG=dev-v0.16.4-0 make -C .. setup-test _deploy
 kind create cluster
 
-helm upgrade --install harikube ./harikube --create-namespace --namespace harikube --set apiServer.create=true --set controllerManager.create=true --set vcluster.exportKubeConfig.server=https://harikube.harikube:443
+git clone https://github.com/HariKube/harikube-helm-charts.git
+
+helm upgrade --install harikube ./harikube 
+--create-namespace --namespace harikube --set apiServer.create=true
+--set controllerManager.create=true
+--set vcluster.exportKubeConfig.server=https://harikube.harikube:443
+
+vcluster connect harikube
+
 # https://github.com/HariKube/serverless-kube-watch-trigger#-pitrigger
 # https://github.com/HariKube/serverless-kube-watch-trigger/tree/main/config/samplespitrigger
 # https://github.com/HariKube/api-extension#transaction
-vcluster connect harikube
 kubectl apply -f api-extension-crd.yaml
 kubectl apply -f serverless-kube-watch-trigger-crd.yaml
-helm upgrade --install harikube-extensions ./harikube --create-namespace --namespace harikube -f ./harikube/values-extensions.yaml
+helm upgrade --install harikube-extensions ./harikube --create-namespace 
+--namespace harikube -f ./harikube/values-extensions.yaml
+
 
 # https://github.com/HariKube/harikube/tree/master/test/demo/interactive
 
@@ -16,13 +25,12 @@ investigate available api extensions, aggregation apis, crds and services on the
 do you find any service related to trigger ai agents based on the findings? (short answer)
 give me a simple example pitrigger based on registered cluster crd (short answer)
 
-kubectl apply -f bootstrap-and-trigger.yaml
+kubectl apply -f rbac.yaml trigger.yaml
 kubectl get cm -o yaml -w
 docker exec -w /opt/kafka/bin broker ./kafka-console-consumer.sh --from-beginning --topic outgoing --bootstrap-server broker:29092 | grep review-me
-k9s -n default -c pod
+kubectl get jobs -w
 
 printf '%s' '/registry/configmaps/default/review-me-'$(date +"%s")'#create:{"apiVersion": "v1","kind": "ConfigMap","metadata": {"name": "review-me","labels": {"ai.harikube.io/enabled": "true","ai.harikube.io/status": "pending"}},"data": {"proposal": "Please validate this proposal for a safe namespace-restricted watcher.\nIt should watch ConfigMaps only in the test namespace, use least-privilege RBAC,\nassign a risk score of 0, 25, 50, 75, or 100,\nlabel the triggering ConfigMap with `ai.harikube.io/risk-score`,\nand set `ai.harikube.io/result` from that score without modifying resources outside that namespace."}}' | docker exec -i -w /opt/kafka/bin broker ./kafka-console-producer.sh --topic incoming --bootstrap-server broker:29092 --reader-property "parse.key=true" --reader-property "key.separator=:"
-
 # apiVersion: v1
 # kind: ConfigMap
 # metadata:
