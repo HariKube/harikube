@@ -163,6 +163,11 @@ func Listen(ctx context.Context, config Config) (etcd ETCDConfig, rerr error) {
 			metrics.SQLTime,
 			metrics.CompactTotal,
 			metrics.InsertErrorsTotal,
+			metrics.KafkaConsumeTotal,
+			metrics.KafkaConsumeTime,
+			metrics.KafkaProduceTotal,
+			metrics.KafkaProduceTime,
+			metrics.KafkaProduceRetriesTotal,
 		)
 	}
 
@@ -199,6 +204,17 @@ func Listen(ctx context.Context, config Config) (etcd ETCDConfig, rerr error) {
 			return ETCDConfig{}, fmt.Errorf("creating Kafka producer: %w", err)
 		}
 		streamdrivers.RegisterProducer("all", kafkaProducer)
+
+		// Graceful shutdown: on signal-context cancellation, close the writer
+		// so buffered batches flush before process exit. run() waits on wg.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-ctx.Done()
+			if err := kafkaProducer.Close(); err != nil {
+				logrus.Errorf("Failed to close Kafka egress producer: %v", err)
+			}
+		}()
 	}
 
 	// set up GRPC server and register services

@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	jsoniter "github.com/json-iterator/go"
+	"github.com/k3s-io/kine/pkg/metrics"
 	"github.com/k3s-io/kine/pkg/server"
 	"github.com/k3s-io/kine/pkg/util"
 	"github.com/segmentio/kafka-go"
@@ -47,6 +48,7 @@ func StartKafkaConsumer(ctx context.Context, wg *sync.WaitGroup, backend server.
 		if err != nil {
 			return fmt.Errorf("creating DLQ producer: %w", err)
 		}
+		dlqWriter.stream = "dlq"
 	}
 
 	readerCount := config.ReaderCount()
@@ -103,8 +105,14 @@ func StartKafkaConsumer(ctx context.Context, wg *sync.WaitGroup, backend server.
 					Dialer:                 dialer,
 				})
 
-				brokers := fmt.Sprintf("%v", config.Brokers)
-				logrus.Infof("Worker %s subscribed to topic: %s [reader:%d]", brokers, config.Topic, idx)
+				workerLog := logrus.WithFields(logrus.Fields{
+					"direction": "inbound",
+					"brokers":   fmt.Sprintf("%v", config.Brokers),
+					"group_id":  config.GroupID,
+					"topic":     config.Topic,
+					"reader":    idx,
+				})
+				workerLog.Infof("Kafka consumer subscribed")
 
 				// bounded worker pool controls in-flight validation concurrency
 				poolSize := validationPoolSize
@@ -115,91 +123,108 @@ func StartKafkaConsumer(ctx context.Context, wg *sync.WaitGroup, backend server.
 				var workerWG2 sync.WaitGroup
 				fatal := make(chan struct{}, 1)
 
-				// shared per-message processing closure to avoid duplication; returns true if outer loop should break
-				handleMessage := func(mm kafka.Message, async bool) bool {
-					key := string(mm.Key)
-					keyParts := strings.Split(key, "#")
-					if len(keyParts) != 2 {
-						logrus.Errorf("Worker %s received invalid key for %s: %v", brokers, key, errors.New("invalid topic format"))
-
-						if dlqWriter != nil {
-							br := false
-							dlqWriter.SendMessage(key, mm.Value,
-								func(dlqErr error) {
-									logrus.Errorf("Worker %s failed to write to DLQ [Key: %s]: %v. Skipping offset commit.", brokers, key, dlqErr)
-									br = true
-								},
-								map[string][]byte{"x-error-reason": []byte(fmt.Sprintf("invalid key format: %s", key))},
-							)
-							if br {
-								if async {
-									select {
-									case fatal <- struct{}{}:
-									default:
-									}
-									_ = r.Close()
-								}
-								return true
-							}
-						}
-
-						commCtx, commCancel := context.WithTimeout(ctx, commitTimeout)
-						if err := r.CommitMessages(commCtx, mm); err != nil {
-							logrus.Errorf("Worker %s error committing message [%s]: %v", brokers, key, err)
-							commCancel()
-							return true
-						}
-						commCancel()
+				// sendToDLQ writes the message to the DLQ; on DLQ write failure it
+				// reports fatal (closing the reader when async) and returns true.
+				sendToDLQ := func(msgLog *logrus.Entry, mm kafka.Message, reason string, async bool) bool {
+					if dlqWriter == nil {
 						return false
 					}
+					br := false
+					dlqWriter.SendMessage(string(mm.Key), mm.Value,
+						func(dlqErr error) {
+							msgLog.WithError(dlqErr).Errorf("Failed to write message to DLQ; skipping offset commit")
+							br = true
+						},
+						map[string][]byte{"x-error-reason": []byte(reason)},
+					)
+					if br {
+						if async {
+							select {
+							case fatal <- struct{}{}:
+							default:
+							}
+							_ = r.Close()
+						}
+						return true
+					}
+					return false
+				}
+
+				// commit commits the message offset; returns true if the outer loop should break.
+				commit := func(msgLog *logrus.Entry, mm kafka.Message) bool {
+					commCtx, commCancel := context.WithTimeout(ctx, commitTimeout)
+					defer commCancel()
+					if err := r.CommitMessages(commCtx, mm); err != nil {
+						msgLog.WithError(err).Errorf("Failed to commit message offset")
+						return true
+					}
+					return false
+				}
+
+				// shared per-message processing closure to avoid duplication; returns true if outer loop should break
+				handleMessage := func(mm kafka.Message, async bool) bool {
+					start := time.Now()
+					key := string(mm.Key)
+					msgLog := workerLog.WithFields(logrus.Fields{
+						"topic":     mm.Topic,
+						"partition": mm.Partition,
+						"offset":    mm.Offset,
+						"key":       key,
+					})
+					msgLog.Debugf("Fetched message")
+
+					// observe records metrics and slow-processing logs for this message.
+					observe := func(operation, result string) {
+						metrics.ObserveKafkaConsume(mm.Topic, operation, result, start, logrus.Fields{
+							"partition": mm.Partition,
+							"offset":    mm.Offset,
+							"key":       key,
+							"reader":    idx,
+						})
+					}
+
+					keyParts := strings.Split(key, "#")
+					if len(keyParts) != 2 {
+						msgLog.WithError(errors.New("invalid key format")).Errorf("Message key must be <resource>#<operation>")
+						observe("unknown", "invalid_key")
+
+						if sendToDLQ(msgLog, mm, fmt.Sprintf("invalid key format: %s", key), async) {
+							return true
+						}
+						return commit(msgLog, mm)
+					}
+					operation := keyParts[1]
+					msgLog = msgLog.WithField("operation", operation)
 
 					var backendErr error
 					opCtx, opCancel := context.WithTimeout(ctx, backendOpTimeout)
 					defer opCancel()
 
 					// Perform Kubernetes dry-run validation before trying backend mutations
+					dryRunStart := time.Now()
 					if err := func() error {
 						kubeCtx, kubeCancel := context.WithTimeout(ctx, dryRunTimeout)
 						defer kubeCancel()
-						return performKubernetesDryRun(kubeCtx, kubernetesAPIEndpoint, keyParts[0], keyParts[1], mm.Value)
+						return performKubernetesDryRun(kubeCtx, kubernetesAPIEndpoint, keyParts[0], operation, mm.Value)
 					}(); err != nil {
-						// Send to DLQ and commit
-						logrus.Errorf("Worker %s dry-run validation failed for [%s]: %v", brokers, key, err)
-						if dlqWriter != nil {
-							br := false
-							dlqWriter.SendMessage(key, mm.Value,
-								func(dlqErr error) {
-									logrus.Errorf("Worker %s failed to write to DLQ [Key: %s]: %v. Skipping offset commit.", brokers, key, dlqErr)
-									br = true
-								},
-								map[string][]byte{"x-error-reason": []byte(err.Error())},
-							)
-							if br {
-								if async {
-									select {
-									case fatal <- struct{}{}:
-									default:
-									}
-									_ = r.Close()
-								}
-								return true
-							}
-						}
+						msgLog.WithError(err).WithField("dry_run_duration", time.Since(dryRunStart).String()).
+							Errorf("Kubernetes dry-run validation failed")
+						observe(operation, "dry_run_failed")
 
-						commCtx, commCancel := context.WithTimeout(ctx, commitTimeout)
-						if err := r.CommitMessages(commCtx, mm); err != nil {
-							logrus.Errorf("Worker %s error committing message [%s]: %v", brokers, key, err)
-							commCancel()
+						if sendToDLQ(msgLog, mm, err.Error(), async) {
 							return true
 						}
-						commCancel()
-						return false
+						return commit(msgLog, mm)
 					}
-					switch keyParts[1] {
+					dryRunDuration := time.Since(dryRunStart)
+
+					backendStart := time.Now()
+					switch operation {
 					case "create":
 						obj := &unstructured.Unstructured{}
 						if _, _, backendErr = unstructuredDecoder.Decode(mm.Value, nil, obj); backendErr != nil {
-							logrus.Errorf("Worker %s failed to decode object [%s]: %v", brokers, key, backendErr)
+							msgLog.WithError(backendErr).Errorf("Failed to decode object")
+							observe(operation, "decode_error")
 							return false
 						}
 						if obj.GetCreationTimestamp().Time.IsZero() {
@@ -222,66 +247,56 @@ func StartKafkaConsumer(ctx context.Context, wg *sync.WaitGroup, backend server.
 						var objNewValue []byte
 						objNewValue, backendErr = jsoniter.Marshal(obj)
 						if backendErr != nil {
-							logrus.Errorf("Worker %s failed to default new object [%s]: %v", brokers, key, backendErr)
+							msgLog.WithError(backendErr).Errorf("Failed to default new object")
+							observe(operation, "decode_error")
 							return false
 						}
 						if _, backendErr = backend.Create(opCtx, keyParts[0], objNewValue, 0); backendErr != nil {
-							logrus.Errorf("Worker %s failed to create object [%s]: %v", brokers, key, backendErr)
+							msgLog.WithError(backendErr).Errorf("Failed to create object in backend")
 						}
 					case "update":
 						obj := util.GetObjectByKey(keyParts[0])
 						if _, _, backendErr = decoder.Decode(mm.Value, nil, obj); backendErr != nil {
-							logrus.Errorf("Worker %s failed to decode object [%s]: %v", brokers, key, backendErr)
+							msgLog.WithError(backendErr).Errorf("Failed to decode object")
+							observe(operation, "decode_error")
 							return false
 						}
 						var revision int64
 						resourceVersion := util.GetResourceVersionByObject(obj)
 						revision, backendErr = strconv.ParseInt(resourceVersion, 10, 64)
 						if backendErr != nil {
-							logrus.Errorf("Worker %s failed to parse resource version %s of [%s]: %v", brokers, resourceVersion, key, backendErr)
+							msgLog.WithError(backendErr).Errorf("Failed to parse resource version %q", resourceVersion)
+							observe(operation, "decode_error")
 							return false
 						}
 						if _, _, _, backendErr = backend.Update(opCtx, keyParts[0], mm.Value, revision, 0); backendErr != nil {
-							logrus.Errorf("Worker %s failed to update object [%s]: %v", brokers, key, backendErr)
+							msgLog.WithError(backendErr).Errorf("Failed to update object in backend")
 						}
 					case "delete":
 						if _, _, _, backendErr = backend.Delete(opCtx, keyParts[0], 0); backendErr != nil {
-							logrus.Errorf("Worker %s failed to delete object [%s]: %v", brokers, key, backendErr)
+							msgLog.WithError(backendErr).Errorf("Failed to delete object in backend")
 						}
 					default:
-						backendErr = fmt.Errorf("Worker %s unsupported operation: %s", brokers, keyParts[1])
+						backendErr = fmt.Errorf("unsupported operation: %s", operation)
+						msgLog.WithError(backendErr).Errorf("Unsupported operation")
 					}
+					backendDuration := time.Since(backendStart)
 
-					commCtx, commCancel := context.WithTimeout(ctx, commitTimeout)
-
-					if backendErr != nil && dlqWriter != nil {
-						br := false
-						dlqWriter.SendMessage(key, mm.Value,
-							func(dlqErr error) {
-								logrus.Errorf("Worker %s failed to write to DLQ [Key: %s]: %v. Skipping offset commit.", brokers, key, dlqErr)
-								br = true
-							},
-							map[string][]byte{"x-error-reason": []byte(backendErr.Error())},
-						)
-						if br {
-							commCancel()
-							if async {
-								select {
-								case fatal <- struct{}{}:
-								default:
-								}
-								_ = r.Close()
-							}
+					if backendErr != nil {
+						observe(operation, "backend_error")
+						if sendToDLQ(msgLog, mm, backendErr.Error(), async) {
 							return true
 						}
+					} else {
+						observe(operation, "success")
+						msgLog.WithFields(logrus.Fields{
+							"dry_run_duration": dryRunDuration.String(),
+							"backend_duration": backendDuration.String(),
+							"duration":         time.Since(start).String(),
+						}).Debugf("Message processed")
 					}
-					if err := r.CommitMessages(commCtx, mm); err != nil {
-						logrus.Errorf("Worker %s error committing message [%s]: %v", brokers, key, err)
-						commCancel()
-						return true
-					}
-					commCancel()
-					return false
+
+					return commit(msgLog, mm)
 				}
 
 				for {
@@ -295,13 +310,10 @@ func StartKafkaConsumer(ctx context.Context, wg *sync.WaitGroup, backend server.
 							break
 						}
 
-						logrus.Errorf("Worker %s failed to fetch message: %v", brokers, err)
+						workerLog.WithError(err).Errorf("Failed to fetch message")
 
 						continue
 					}
-
-					logrus.Debugf("Worker %s: topic=%s partition=%d offset=%d key=%s",
-						brokers, m.Topic, m.Partition, m.Offset, string(m.Key))
 
 					// if configured for concurrency, dispatch message processing to worker pool
 					if poolSize > 1 {
@@ -326,14 +338,14 @@ func StartKafkaConsumer(ctx context.Context, wg *sync.WaitGroup, backend server.
 				workerWG2.Wait()
 
 				if err := r.Close(); err != nil {
-					logrus.Errorf("Worker %s failed to close reader: %v", brokers, err)
+					workerLog.WithError(err).Errorf("Failed to close reader")
 				}
 
 				select {
 				case <-ctx.Done():
 					return
 				case <-time.After(time.Second):
-					logrus.Infof("Worker %s cooldown finished: %s", brokers, config.Topic)
+					workerLog.Infof("Cooldown finished; resubscribing")
 				}
 			}
 		}()
@@ -348,6 +360,9 @@ type KafkaProducer struct {
 	writer    *kafka.Writer
 	config    *ProducerConfig
 	dlqWriter *KafkaProducer
+	// stream labels the producer for metrics/logging: "egress" for the main
+	// outbound stream, "dlq" for dead-letter writers.
+	stream string
 }
 
 // NewKafkaProducer creates a producer for the outbound (egress) stream from a
@@ -363,6 +378,7 @@ func NewKafkaProducer(ctx context.Context, config *ProducerConfig) (*KafkaProduc
 		name:   strings.Join(config.Brokers, ","),
 		ctx:    ctx,
 		config: config,
+		stream: "egress",
 		writer: kafka.NewWriter(kafka.WriterConfig{
 			Brokers:     config.Brokers,
 			Topic:       config.Topic,
@@ -387,6 +403,7 @@ func NewKafkaProducer(ctx context.Context, config *ProducerConfig) (*KafkaProduc
 		if err != nil {
 			return nil, err
 		}
+		producer.dlqWriter.stream = "dlq"
 	}
 
 	return &producer, nil
@@ -409,6 +426,17 @@ func compressionCodec(name string) compress.Compression {
 	}
 }
 
+// producerLog returns a logrus entry with the producer's identity fields.
+func (p *KafkaProducer) producerLog(key string) *logrus.Entry {
+	return logrus.WithFields(logrus.Fields{
+		"direction": "outbound",
+		"stream":    p.stream,
+		"brokers":   p.name,
+		"topic":     p.config.Topic,
+		"key":       key,
+	})
+}
+
 func (p *KafkaProducer) SendMessage(key string, value []byte, errorCallback func(error), headers map[string][]byte) {
 	msg := kafka.Message{
 		Key:   []byte(key),
@@ -424,16 +452,26 @@ func (p *KafkaProducer) SendMessage(key string, value []byte, errorCallback func
 		}
 	}
 
-	err := p.writeWithRetry(&msg)
+	start := time.Now()
+	attempts, err := p.writeWithRetry(&msg)
+	result := metrics.ResultSuccess
 	if err != nil {
-		logrus.Errorf("Failed to write message to Kafka %s (key: %s): %v", p.name, key, err)
+		result = metrics.ResultError
+	}
+	metrics.ObserveKafkaProduce(p.stream, p.config.Topic, result, start, attempts, logrus.Fields{
+		"key":     key,
+		"brokers": p.name,
+	})
+
+	if err != nil {
+		p.producerLog(key).WithError(err).WithField("attempts", attempts).Errorf("Failed to write message to Kafka")
 
 		if errorCallback != nil {
 			errorCallback(err)
 		} else if p.dlqWriter != nil {
 			p.dlqWriter.SendMessage(key, value,
 				func(dlqErr error) {
-					logrus.Errorf("Worker %s failed to write to DLQ [Key: %s]: %v. Skipping offset commit.", p.name, key, dlqErr)
+					p.producerLog(key).WithError(dlqErr).Errorf("Failed to write message to DLQ; skipping offset commit")
 				},
 				map[string][]byte{
 					"x-error-reason": []byte(err.Error()),
@@ -445,7 +483,8 @@ func (p *KafkaProducer) SendMessage(key string, value []byte, errorCallback func
 
 // writeWithRetry writes a message with application-level retry and exponential
 // backoff, on top of the per-attempt retries done by kafka-go (MaxAttempts).
-func (p *KafkaProducer) writeWithRetry(msg *kafka.Message) error {
+// It returns the number of attempts performed and the last error, if any.
+func (p *KafkaProducer) writeWithRetry(msg *kafka.Message) (int, error) {
 	retry := p.config.Retry
 	attempts := retry.MaxAttempts
 	if attempts <= 0 {
@@ -471,16 +510,20 @@ func (p *KafkaProducer) writeWithRetry(msg *kafka.Message) error {
 		err = p.writer.WriteMessages(ctx, *msg)
 		cancel()
 		if err == nil {
-			return nil
+			return i + 1, nil
 		}
 		if p.ctx.Err() != nil {
-			return err
+			return i + 1, err
 		}
 		if i < attempts-1 {
-			logrus.Warnf("Kafka write attempt %d/%d to %s failed (key: %s): %v; retrying in %s", i+1, attempts, p.name, string(msg.Key), err, backoff)
+			p.producerLog(string(msg.Key)).WithError(err).WithFields(logrus.Fields{
+				"attempt":     i + 1,
+				"max_retries": attempts,
+				"backoff":     backoff.String(),
+			}).Warnf("Kafka write failed; retrying")
 			select {
 			case <-p.ctx.Done():
-				return err
+				return i + 1, err
 			case <-time.After(backoff):
 			}
 			backoff *= 2
@@ -489,7 +532,7 @@ func (p *KafkaProducer) writeWithRetry(msg *kafka.Message) error {
 			}
 		}
 	}
-	return err
+	return attempts, err
 }
 
 func (p *KafkaProducer) Close() error {
