@@ -288,5 +288,22 @@ jobs:
 
             ## Release Notes
 
+            ### Kafka streams
+
+            HariKube integrates with Kafka in both directions, each configured with a separate file:
+
+            - **Inbound (ingress)** — set `KAFKA_INGRESS_FILE` to a YAML/JSON config file. Messages with keys of the form `<registry key>#<create|update|delete>` are dry-run validated against the Kubernetes API before being applied to the backend; failures are forwarded to the configured dead-letter queue.
+            - **Outbound (egress)** — set `KAFKA_EGRESS_FILE` to a YAML/JSON config file. Every change applied to the backend is published as a change event.
+
+            Each file has its own `brokers`, `topic`, tuning, `security` (TLS/SASL with password sourced from env or file), `retry` (exponential backoff), and `dlq` sections. See [examples/kafka-ingress.yaml](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/examples/kafka-ingress.yaml) and [examples/kafka-egress.yaml](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/examples/kafka-egress.yaml) for fully commented examples. The deprecated base64-JSON environment variables (`KAFKA_INGRESS`/`KAFKA_EGRESS`, `*_DLQ`) are still honoured as a fallback.
+
+            ### Transaction endpoint
+
+            `Create` calls to keys with the `/harikube/transaction/` prefix are executed as a multi-resource transaction: the value must be an object with `specs.resources` (a map of `<key>#<op>` to resource payload, each carrying `metadata.resourceVersion`). All operations run in a single backend transaction and either all commit or the whole batch is rolled back (surfaced as `ErrGRPCTooManyOps` to the client).
+
+            ### Separate history storage (`_kine_separate_history`)
+
+            DSN parameter for the mysql/pgsql/sqlite endpoints, e.g. `--endpoint='mysql://.../kine?_kine_separate_history'`. When present, deleted/replaced revisions are archived into a dedicated `kine_history` table (via the `kine_archive_delete` trigger) instead of being kept in the main `kine` table — keeping the hot table small at the cost of a second table and trigger. Omitting the flag drops the trigger/history table.
+
         draft: true
         prerelease: ${{ startsWith(github.ref, 'refs/heads/rc-') || startsWith(github.ref, 'refs/heads/beta-') || startsWith(github.ref, 'refs/heads/alpha-') }}  
