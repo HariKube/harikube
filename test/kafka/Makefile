@@ -4,9 +4,6 @@ include ../Makefile
 KUBECONFIG?=$(HOME)/.kube/kafka-config
 export KUBECONFIG
 
-$(KUBECONFIG):
-	mkdir -p $(dir $@) ; touch $@
-
 all: build test
 
 .PHONY: setup-test
@@ -21,12 +18,11 @@ setup-test: cleanup-test $(KUBECONFIG)
 	docker run -d \
 		--name harikube_middleware_harikube_kafka \
 		--net=host \
-		-e KAFKA_INGRESS="$$(base64 -w0 $(MAKEFILE_DIR)kafka/kafka-ingress.json)" \
-		-e KAFKA_INGRESS_DLQ="$$(base64 -w0 $(MAKEFILE_DIR)kafka/kafka-ingress-dlq.json)" \
-		-e KAFKA_ENGRESS="$$(base64 -w0 $(MAKEFILE_DIR)kafka/kafka-engress.json)" \
-		-e KAFKA_ENGRESS_DLQ="$$(base64 -w0 $(MAKEFILE_DIR)kafka/kafka-ingress-dlq.json)" \
+		-e KAFKA_INGRESS_FILE=/etc/kafka/kafka-ingress.yaml \
+		-e KAFKA_EGRESS_FILE=/etc/kafka/kafka-egress.yaml \
 		-e KUBECONFIG=/etc/kubeconfig \
 		-v $(KUBECONFIG):/etc/kubeconfig \
+		-v $(MAKEFILE_DIR)kafka:/etc/kafka:ro \
 		-u 0:0 \
 		$(REPO)/$(IMAGE_NAME):$(TAG) \
 		--metrics-bind-address=0 \

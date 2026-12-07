@@ -1,0 +1,14 @@
+# Inbound (ingress) stream config for the Kafka integration test.
+# Mounted into the kine container and referenced via KAFKA_INGRESS_FILE.
+brokers:
+  - 172.17.0.1:9092
+topic: incoming
+group_id: stream-reader-group
+start_offset: -2          # oldest: replay all test messages
+
+# Dead-letter queue for messages that fail validation/application (e.g.
+# the duplicate Shirt produced by the test).
+dlq:
+  brokers:
+    - 172.17.0.1:9092
+  topic: dlq

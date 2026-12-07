@@ -15,6 +15,9 @@ export KUBECONFIG
 
 export NAMESPACE = harikube
 
+$(KUBECONFIG):
+	mkdir -p $(dir $@) ; touch $@
+
 all: build test-all
 
 .PHONY: build
@@ -23,11 +26,11 @@ build:
 
 .PHONY: test-all
 test-all:
-	$(MAKE) -BC api test
-	$(MAKE) -BC helm test
-	$(MAKE) -BC openshift test
-	$(MAKE) -BC redhat test
-	$(MAKE) -BC rke2 test
+	$(MAKE) -BC $(MAKEFILE_DIR)/api test
+	$(MAKE) -BC $(MAKEFILE_DIR)/helm test
+	$(MAKE) -BC $(MAKEFILE_DIR)/openshift test
+	$(MAKE) -BC $(MAKEFILE_DIR)/redhat test
+	$(MAKE) -BC $(MAKEFILE_DIR)/rke2 test
 
 .PHONY: setup-test
 setup-test: cleanup-test

@@ -38,6 +38,48 @@ const (
 	maxSendBytes      = math.MaxInt32
 )
 
+// loadKafkaIngressConfig loads the inbound (consumer) stream configuration.
+// KAFKA_INGRESS_FILE pointing at a YAML/JSON config file takes precedence; the
+// deprecated base64-encoded JSON in KAFKA_INGRESS (+KAFKA_INGRESS_DLQ) is kept
+// as a backwards-compatible fallback. Returns nil when ingress is disabled.
+func loadKafkaIngressConfig() (*streams.ConsumerConfig, error) {
+	if path := strings.TrimSpace(os.Getenv("KAFKA_INGRESS_FILE")); path != "" {
+		return streams.LoadConsumerConfigFile(path)
+	}
+	if enc, ok := os.LookupEnv("KAFKA_INGRESS"); ok {
+		logrus.Warnf("KAFKA_INGRESS base64-JSON configuration is deprecated; use KAFKA_INGRESS_FILE instead")
+		return streams.LoadLegacyConsumerConfig(enc, os.Getenv("KAFKA_INGRESS_DLQ"))
+	}
+	return nil, nil
+}
+
+// loadKafkaEgressConfig loads the outbound (producer) stream configuration.
+// KAFKA_EGRESS_FILE pointing at a YAML/JSON config file takes precedence; the
+// deprecated base64-encoded JSON in KAFKA_EGRESS (or legacy misspelling
+// KAFKA_ENGRESS, +KAFKA_EGRESS_DLQ/KAFKA_ENGRESS_DLQ) is kept as a
+// backwards-compatible fallback. Returns nil when egress is disabled.
+func loadKafkaEgressConfig() (*streams.ProducerConfig, error) {
+	if path := strings.TrimSpace(os.Getenv("KAFKA_EGRESS_FILE")); path != "" {
+		return streams.LoadProducerConfigFile(path)
+	}
+	if path := strings.TrimSpace(os.Getenv("KAFKA_ENGRESS_FILE")); path != "" {
+		return streams.LoadProducerConfigFile(path)
+	}
+	enc, ok := os.LookupEnv("KAFKA_EGRESS")
+	if !ok {
+		enc, ok = os.LookupEnv("KAFKA_ENGRESS")
+	}
+	if ok {
+		logrus.Warnf("KAFKA_EGRESS base64-JSON configuration is deprecated; use KAFKA_EGRESS_FILE instead")
+		dlq := os.Getenv("KAFKA_EGRESS_DLQ")
+		if dlq == "" {
+			dlq = os.Getenv("KAFKA_ENGRESS_DLQ")
+		}
+		return streams.LoadLegacyProducerConfig(enc, dlq)
+	}
+	return nil, nil
+}
+
 type Config struct {
 	GRPCServer                      *grpc.Server
 	WaitGroup                       *sync.WaitGroup
@@ -142,13 +184,17 @@ func Listen(ctx context.Context, config Config) (etcd ETCDConfig, rerr error) {
 		return ETCDConfig{}, fmt.Errorf("starting kine backend: %w", err)
 	}
 
-	if kafkaConfig, ok := os.LookupEnv("KAFKA_INGRESS"); ok {
-		if err := streams.StartKafkaConsumer(ctx, wg, backend, kafkaConfig, os.Getenv("KAFKA_INGRESS_DLQ"), config.KubernetesAPIEndpoint, config.KubernetesAPIValidationPoolSize); err != nil {
+	if ingressConfig, err := loadKafkaIngressConfig(); err != nil {
+		return ETCDConfig{}, fmt.Errorf("loading Kafka ingress configuration: %w", err)
+	} else if ingressConfig != nil {
+		if err := streams.StartKafkaConsumer(ctx, wg, backend, ingressConfig, config.KubernetesAPIEndpoint, config.KubernetesAPIValidationPoolSize); err != nil {
 			return ETCDConfig{}, fmt.Errorf("creating Kafka consumer: %w", err)
 		}
 	}
-	if config, ok := os.LookupEnv("KAFKA_ENGRESS"); ok {
-		kafkaProducer, err := streams.NewKafkaProducer(ctx, config, os.Getenv("KAFKA_ENGRESS_DLQ"))
+	if egressConfig, err := loadKafkaEgressConfig(); err != nil {
+		return ETCDConfig{}, fmt.Errorf("loading Kafka egress configuration: %w", err)
+	} else if egressConfig != nil {
+		kafkaProducer, err := streams.NewKafkaProducer(ctx, egressConfig)
 		if err != nil {
 			return ETCDConfig{}, fmt.Errorf("creating Kafka producer: %w", err)
 		}

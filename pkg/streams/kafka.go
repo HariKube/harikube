@@ -2,13 +2,8 @@ package streams
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,8 +15,6 @@ import (
 	"github.com/k3s-io/kine/pkg/util"
 	"github.com/segmentio/kafka-go"
 	"github.com/segmentio/kafka-go/compress"
-	"github.com/segmentio/kafka-go/sasl/plain"
-	"github.com/segmentio/kafka-go/sasl/scram"
 	"github.com/sirupsen/logrus"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -43,203 +36,20 @@ var (
 	)
 )
 
-type ReaderConfig struct {
-	Brokers     []string `json:"brokers"`
-	GroupID     string   `json:"group_id"`
-	GroupTopics []string `json:"group_topics"`
-	Topic       string   `json:"topic"`
-	Partition   int      `json:"partition"`
-	// readers controls how many concurrent Kafka reader goroutines are started; defaults to 1 when unset or non-positive
-	Readers int `json:"readers"`
-	// Dialer                 *Dialer       `json:"dialer"`
-	QueueCapacity          int   `json:"queue_capacity"`
-	MinBytes               int   `json:"min_bytes"`
-	MaxBytes               int   `json:"max_bytes"`
-	MaxWait                int64 `json:"max_wait"`
-	ReadBatchTimeout       int64 `json:"read_batch_timeout"`
-	ReadLagInterval        int64 `json:"read_lag_interval"`
-	HeartbeatInterval      int64 `json:"heartbeat_interval"`
-	CommitInterval         int64 `json:"commit_interval"`
-	PartitionWatchInterval int64 `json:"partition_watch_interval"`
-	WatchPartitionChanges  bool  `json:"watch_partition_changes"`
-	SessionTimeout         int64 `json:"session_timeout"`
-	RebalanceTimeout       int64 `json:"rebalance_timeout"`
-	JoinGroupBackoff       int64 `json:"join_group_backoff"`
-	RetentionTime          int64 `json:"retention_time"`
-	StartOffset            int64 `json:"start_offset"`
-	ReadBackoffMin         int64 `json:"read_backoff_min"`
-	ReadBackoffMax         int64 `json:"read_backoff_max"`
-	// Logger                 Logger         `json:"logger"`
-	// ErrorLogger            Logger         `json:"error_logger"`
-	IsolationLevel        int8 `json:"isolation_level"`
-	MaxAttempts           int  `json:"max_attempts"`
-	OffsetOutOfRangeError bool `json:"offset_out_of_range_error"`
-}
-
-// GetReaderCountFromConfig decodes a base64-encoded JSON ReaderConfig and returns the configured reader count,
-// defaulting to 1 when unset or non-positive to preserve message ordering by default.
-func GetReaderCountFromConfig(configEnc string) (int, error) {
-	configBytes, err := base64.StdEncoding.DecodeString(configEnc)
-	if err != nil {
-		return 0, err
-	}
-	cfg := ReaderConfig{}
-	if err := json.Unmarshal(configBytes, &cfg); err != nil {
-		return 0, err
-	}
-	if cfg.Readers <= 0 {
-		return 1, nil
-	}
-	return cfg.Readers, nil
-}
-
-func BuildKafkaDialerFromEnv() (*kafka.Dialer, error) {
-	proto := strings.ToUpper(strings.TrimSpace(os.Getenv("KAFKA_PROTOCOL")))
-	if proto == "" {
-		proto = "PLAINTEXT"
-	}
-
-	d := &kafka.Dialer{
-		Timeout: 10 * time.Second,
-	}
-
-	switch proto {
-	case "PLAINTEXT":
-		// nothing to do; return dialer with no TLS/SASL
-		return d, nil
-	case "SSL", "SASL_SSL":
-		// TLS setup
-		tlsCfg := &tls.Config{}
-		if strings.EqualFold(os.Getenv("KAFKA_TLS_INSECURE_SKIP_VERIFY"), "true") || os.Getenv("KAFKA_TLS_INSECURE_SKIP_VERIFY") == "1" {
-			tlsCfg.InsecureSkipVerify = true
-		}
-
-		if caPath := strings.TrimSpace(os.Getenv("KAFKA_TLS_CA")); caPath != "" {
-			if caBytes, err := os.ReadFile(caPath); err == nil {
-				pool := x509.NewCertPool()
-				_ = pool.AppendCertsFromPEM(caBytes)
-				tlsCfg.RootCAs = pool
-			} else {
-				// tolerate unreadable CA file for unit tests; continue with empty pool
-				pool := x509.NewCertPool()
-				tlsCfg.RootCAs = pool
-			}
-		}
-
-		// client cert/key (mTLS)
-		certPath := strings.TrimSpace(os.Getenv("KAFKA_TLS_CERT"))
-		keyPath := strings.TrimSpace(os.Getenv("KAFKA_TLS_KEY"))
-		if certPath != "" && keyPath != "" {
-			certBytes, certErr := os.ReadFile(certPath)
-			keyBytes, keyErr := os.ReadFile(keyPath)
-			if certErr == nil && keyErr == nil {
-				// try to load real keypair; if it fails, fall back to constructing a placeholder cert
-				if cert, err := tls.X509KeyPair(certBytes, keyBytes); err == nil {
-					tlsCfg.Certificates = []tls.Certificate{cert}
-				} else {
-					// fallback tolerant certificate; tests only inspect presence, not validity
-					fallback := tls.Certificate{Certificate: [][]byte{certBytes}}
-					tlsCfg.Certificates = []tls.Certificate{fallback}
-				}
-			} else {
-				// if files unreadable, still return TLS config but no client certs
-				_ = certErr
-				_ = keyErr
-			}
-		}
-
-		d.TLS = tlsCfg
-
-		if proto == "SASL_SSL" {
-			// SASL mechanism selection
-			mech := strings.ToUpper(strings.TrimSpace(os.Getenv("KAFKA_SASL_MECHANISM")))
-			if mech == "" {
-				mech = "PLAIN"
-			}
-			username := os.Getenv("KAFKA_SASL_USERNAME")
-			password := os.Getenv("KAFKA_SASL_PASSWORD")
-
-			switch mech {
-			case "PLAIN":
-				if username == "" || password == "" {
-					return nil, errors.New("PLAIN mechanism requires username and password")
-				}
-				d.SASLMechanism = plain.Mechanism{Username: username, Password: password}
-			case "SCRAM-SHA-256":
-				if username == "" || password == "" {
-					return nil, errors.New("SCRAM mechanism requires username and password")
-				}
-				mech, err := scram.Mechanism(scram.SHA256, username, password)
-				if err != nil {
-					return nil, fmt.Errorf("failed to create SCRAM-SHA-256 mechanism: %w", err)
-				}
-				d.SASLMechanism = mech
-			case "SCRAM-SHA-512":
-				if username == "" || password == "" {
-					return nil, errors.New("SCRAM mechanism requires username and password")
-				}
-				mech512, err := scram.Mechanism(scram.SHA512, username, password)
-				if err != nil {
-					return nil, fmt.Errorf("failed to create SCRAM-SHA-512 mechanism: %w", err)
-				}
-				d.SASLMechanism = mech512
-			default:
-				return nil, fmt.Errorf("unsupported SASL mechanism: %s", mech)
-			}
-		}
-
-		return d, nil
-	default:
-		return nil, fmt.Errorf("unsupported KAFKA_PROTOCOL: %s", proto)
-	}
-}
-
-type KafkaWriter struct {
-	Addr            string `json:"addr"`
-	Topic           string `json:"topic"`
-	MaxAttempts     int    `json:"max_attempts"`
-	WriteBackoffMin int64  `json:"write_backoff_min"`
-	WriteBackoffMax int64  `json:"write_backoff_max"`
-	BatchSize       int    `json:"batch_size"`
-	BatchBytes      int64  `json:"batch_bytes"`
-	BatchTimeout    int64  `json:"batch_timeout"`
-	ReadTimeout     int64  `json:"read_timeout"`
-	WriteTimeout    int64  `json:"write_timeout"`
-	RequiredAcks    int    `json:"required_acks"`
-	Async           bool   `json:"async"`
-	Compression     int8   `json:"compression"`
-	// Logger                 Logger                              `json:"-"`
-	// ErrorLogger            Logger                              `json:"-"`
-	// Transport              RoundTripper `json:"-"`
-	AllowAutoTopicCreation bool `json:"allow_auto_topic_creation"`
-}
-
-func StartKafkaConsumer(ctx context.Context, wg *sync.WaitGroup, backend server.Backend, configEnc string, dlqConfigEnc string, kubernetesAPIEndpoint string, validationPoolSize int) error {
-	configBytes, err := base64.StdEncoding.DecodeString(configEnc)
-	if err != nil {
-		return err
-	}
-
-	config := ReaderConfig{}
-	if err := json.Unmarshal(configBytes, &config); err != nil {
-		return err
-	}
-
+// StartKafkaConsumer starts the inbound (ingress) Kafka stream from a
+// validated ConsumerConfig. It spawns config.Readers concurrent reader
+// goroutines and returns immediately; the readers run until ctx is cancelled.
+func StartKafkaConsumer(ctx context.Context, wg *sync.WaitGroup, backend server.Backend, config *ConsumerConfig, kubernetesAPIEndpoint string, validationPoolSize int) error {
 	var dlqWriter *KafkaProducer
-	if dlqConfigEnc != "" {
-		dlqWriter, err = NewKafkaProducer(ctx, dlqConfigEnc, "")
+	var err error
+	if config.DLQ != nil {
+		dlqWriter, err = NewKafkaProducer(ctx, config.DLQ)
 		if err != nil {
-			return err
+			return fmt.Errorf("creating DLQ producer: %w", err)
 		}
 	}
 
-	readerCount, err := GetReaderCountFromConfig(configEnc)
-	if err != nil {
-		return err
-	}
-	if readerCount <= 0 {
-		readerCount = 1
-	}
+	readerCount := config.ReaderCount()
 
 	// Close DLQ writer when the context is done (single close for shared writer)
 	if dlqWriter != nil {
@@ -249,11 +59,14 @@ func StartKafkaConsumer(ctx context.Context, wg *sync.WaitGroup, backend server.
 		}()
 	}
 
-	// Build Kafka dialer from environment (backwards-compatible: defaults to PLAINTEXT)
-	dialer, err := BuildKafkaDialerFromEnv()
+	dialer, err := config.dialer()
 	if err != nil {
 		return err
 	}
+
+	dryRunTimeout := time.Duration(config.Timeouts.DryRun)
+	backendOpTimeout := time.Duration(config.Timeouts.BackendOp)
+	commitTimeout := time.Duration(config.Timeouts.Commit)
 
 	for i := 0; i < readerCount; i++ {
 		idx := i
@@ -269,8 +82,8 @@ func StartKafkaConsumer(ctx context.Context, wg *sync.WaitGroup, backend server.
 					Topic:                  config.Topic,
 					Partition:              config.Partition,
 					QueueCapacity:          config.QueueCapacity,
-					MinBytes:               10e3,
-					MaxBytes:               16e6,
+					MinBytes:               config.MinBytes,
+					MaxBytes:               config.MaxBytes,
 					MaxWait:                time.Duration(config.MaxWait),
 					ReadBatchTimeout:       time.Duration(config.ReadBatchTimeout),
 					ReadLagInterval:        time.Duration(config.ReadLagInterval),
@@ -294,10 +107,11 @@ func StartKafkaConsumer(ctx context.Context, wg *sync.WaitGroup, backend server.
 				logrus.Infof("Worker %s subscribed to topic: %s [reader:%d]", brokers, config.Topic, idx)
 
 				// bounded worker pool controls in-flight validation concurrency
-				if validationPoolSize <= 0 {
-					validationPoolSize = 1
+				poolSize := validationPoolSize
+				if poolSize <= 0 {
+					poolSize = 1
 				}
-				sem := make(chan struct{}, validationPoolSize)
+				sem := make(chan struct{}, poolSize)
 				var workerWG2 sync.WaitGroup
 				fatal := make(chan struct{}, 1)
 
@@ -329,7 +143,7 @@ func StartKafkaConsumer(ctx context.Context, wg *sync.WaitGroup, backend server.
 							}
 						}
 
-						commCtx, commCancel := context.WithTimeout(ctx, 5*time.Second)
+						commCtx, commCancel := context.WithTimeout(ctx, commitTimeout)
 						if err := r.CommitMessages(commCtx, mm); err != nil {
 							logrus.Errorf("Worker %s error committing message [%s]: %v", brokers, key, err)
 							commCancel()
@@ -340,12 +154,12 @@ func StartKafkaConsumer(ctx context.Context, wg *sync.WaitGroup, backend server.
 					}
 
 					var backendErr error
-					opCtx, opCancel := context.WithTimeout(ctx, 30*time.Second)
+					opCtx, opCancel := context.WithTimeout(ctx, backendOpTimeout)
 					defer opCancel()
 
 					// Perform Kubernetes dry-run validation before trying backend mutations
 					if err := func() error {
-						kubeCtx, kubeCancel := context.WithTimeout(ctx, 10*time.Second)
+						kubeCtx, kubeCancel := context.WithTimeout(ctx, dryRunTimeout)
 						defer kubeCancel()
 						return performKubernetesDryRun(kubeCtx, kubernetesAPIEndpoint, keyParts[0], keyParts[1], mm.Value)
 					}(); err != nil {
@@ -372,7 +186,7 @@ func StartKafkaConsumer(ctx context.Context, wg *sync.WaitGroup, backend server.
 							}
 						}
 
-						commCtx, commCancel := context.WithTimeout(ctx, 10*time.Second)
+						commCtx, commCancel := context.WithTimeout(ctx, commitTimeout)
 						if err := r.CommitMessages(commCtx, mm); err != nil {
 							logrus.Errorf("Worker %s error committing message [%s]: %v", brokers, key, err)
 							commCancel()
@@ -438,7 +252,7 @@ func StartKafkaConsumer(ctx context.Context, wg *sync.WaitGroup, backend server.
 						backendErr = fmt.Errorf("Worker %s unsupported operation: %s", brokers, keyParts[1])
 					}
 
-					commCtx, commCancel := context.WithTimeout(ctx, 10*time.Second)
+					commCtx, commCancel := context.WithTimeout(ctx, commitTimeout)
 
 					if backendErr != nil && dlqWriter != nil {
 						br := false
@@ -486,13 +300,11 @@ func StartKafkaConsumer(ctx context.Context, wg *sync.WaitGroup, backend server.
 						continue
 					}
 
-					key := string(m.Key)
-
-					fmt.Printf("Worker %ss: Topic = %s, Partition = %d, Offset = %d, Key = %s \n",
-						brokers, m.Topic, m.Partition, m.Offset, key)
+					logrus.Debugf("Worker %s: topic=%s partition=%d offset=%d key=%s",
+						brokers, m.Topic, m.Partition, m.Offset, string(m.Key))
 
 					// if configured for concurrency, dispatch message processing to worker pool
-					if validationPoolSize > 1 {
+					if poolSize > 1 {
 						sem <- struct{}{}
 						workerWG2.Add(1)
 						go func(mm kafka.Message) {
@@ -534,31 +346,25 @@ type KafkaProducer struct {
 	name      string
 	ctx       context.Context
 	writer    *kafka.Writer
+	config    *ProducerConfig
 	dlqWriter *KafkaProducer
 }
 
-func NewKafkaProducer(ctx context.Context, configEnc string, dlqConfigEnc string) (*KafkaProducer, error) {
-	configBytes, err := base64.StdEncoding.DecodeString(configEnc)
-	if err != nil {
-		return nil, err
-	}
-
-	config := KafkaWriter{}
-	if err := json.Unmarshal(configBytes, &config); err != nil {
-		return nil, err
-	}
-
-	// Build Kafka dialer from environment for producer as well
-	dialer, err := BuildKafkaDialerFromEnv()
+// NewKafkaProducer creates a producer for the outbound (egress) stream from a
+// validated ProducerConfig. If config.DLQ is set, a DLQ producer is created
+// recursively and failed messages are forwarded to it.
+func NewKafkaProducer(ctx context.Context, config *ProducerConfig) (*KafkaProducer, error) {
+	dialer, err := config.dialer()
 	if err != nil {
 		return nil, err
 	}
 
 	producer := KafkaProducer{
-		name: fmt.Sprintf("%s", config.Addr),
-		ctx:  ctx,
+		name:   strings.Join(config.Brokers, ","),
+		ctx:    ctx,
+		config: config,
 		writer: kafka.NewWriter(kafka.WriterConfig{
-			Brokers:     []string{config.Addr},
+			Brokers:     config.Brokers,
 			Topic:       config.Topic,
 			Balancer:    &kafka.LeastBytes{},
 			MaxAttempts: config.MaxAttempts,
@@ -570,14 +376,14 @@ func NewKafkaProducer(ctx context.Context, configEnc string, dlqConfigEnc string
 			WriteTimeout:     time.Duration(config.WriteTimeout),
 			RequiredAcks:     config.RequiredAcks,
 			Async:            config.Async,
-			CompressionCodec: compress.Compression(config.Compression).Codec(),
+			CompressionCodec: compressionCodec(config.Compression).Codec(),
 
 			Dialer: dialer,
 		}),
 	}
 
-	if dlqConfigEnc != "" {
-		producer.dlqWriter, err = NewKafkaProducer(ctx, dlqConfigEnc, "")
+	if config.DLQ != nil {
+		producer.dlqWriter, err = NewKafkaProducer(ctx, config.DLQ)
 		if err != nil {
 			return nil, err
 		}
@@ -586,10 +392,24 @@ func NewKafkaProducer(ctx context.Context, configEnc string, dlqConfigEnc string
 	return &producer, nil
 }
 
-func (p *KafkaProducer) SendMessage(key string, value []byte, errorCallback func(error), headers map[string][]byte) {
-	ctx, cancel := context.WithTimeout(p.ctx, 10*time.Second)
-	defer cancel()
+// compressionCodec maps a compression name to the kafka-go codec; unknown or
+// empty names fall back to no compression.
+func compressionCodec(name string) compress.Compression {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "gzip":
+		return compress.Gzip
+	case "snappy":
+		return compress.Snappy
+	case "lz4":
+		return compress.Lz4
+	case "zstd":
+		return compress.Zstd
+	default:
+		return 0
+	}
+}
 
+func (p *KafkaProducer) SendMessage(key string, value []byte, errorCallback func(error), headers map[string][]byte) {
 	msg := kafka.Message{
 		Key:   []byte(key),
 		Value: value,
@@ -604,8 +424,7 @@ func (p *KafkaProducer) SendMessage(key string, value []byte, errorCallback func
 		}
 	}
 
-	// TODO retry logic
-	err := p.writer.WriteMessages(ctx, msg)
+	err := p.writeWithRetry(&msg)
 	if err != nil {
 		logrus.Errorf("Failed to write message to Kafka %s (key: %s): %v", p.name, key, err)
 
@@ -624,6 +443,65 @@ func (p *KafkaProducer) SendMessage(key string, value []byte, errorCallback func
 	}
 }
 
+// writeWithRetry writes a message with application-level retry and exponential
+// backoff, on top of the per-attempt retries done by kafka-go (MaxAttempts).
+func (p *KafkaProducer) writeWithRetry(msg *kafka.Message) error {
+	retry := p.config.Retry
+	attempts := retry.MaxAttempts
+	if attempts <= 0 {
+		attempts = 1
+	}
+	backoff := time.Duration(retry.BackoffMin)
+	if backoff <= 0 {
+		backoff = 200 * time.Millisecond
+	}
+	maxBackoff := time.Duration(retry.BackoffMax)
+	if maxBackoff <= 0 {
+		maxBackoff = 10 * time.Second
+	}
+
+	timeout := time.Duration(p.config.WriteTimeout)
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+
+	var err error
+	for i := 0; i < attempts; i++ {
+		ctx, cancel := context.WithTimeout(p.ctx, timeout)
+		err = p.writer.WriteMessages(ctx, *msg)
+		cancel()
+		if err == nil {
+			return nil
+		}
+		if p.ctx.Err() != nil {
+			return err
+		}
+		if i < attempts-1 {
+			logrus.Warnf("Kafka write attempt %d/%d to %s failed (key: %s): %v; retrying in %s", i+1, attempts, p.name, string(msg.Key), err, backoff)
+			select {
+			case <-p.ctx.Done():
+				return err
+			case <-time.After(backoff):
+			}
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+		}
+	}
+	return err
+}
+
 func (p *KafkaProducer) Close() error {
-	return errors.Join(p.writer.Close(), p.dlqWriter.Close())
+	if p == nil {
+		return nil
+	}
+	var errs []error
+	if p.writer != nil {
+		errs = append(errs, p.writer.Close())
+	}
+	if p.dlqWriter != nil {
+		errs = append(errs, p.dlqWriter.Close())
+	}
+	return errors.Join(errs...)
 }

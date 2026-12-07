@@ -1,0 +1,64 @@
+# Example outbound (egress) Kafka stream configuration for kine.
+# Point kine at it with: KAFKA_EGRESS_FILE=/etc/kine/kafka-egress.yaml
+#
+# Every change applied to the kine backend (create/update with the object
+# value, delete with only the key) is published to this stream.
+
+# Required: list of Kafka bootstrap brokers.
+brokers:
+  - kafka-1.example.com:9092
+  - kafka-2.example.com:9092
+
+# Required: topic to publish change events to.
+topic: kine-changes
+
+# Producer tuning. Durations accept Go duration strings ("100ms", "10s");
+# bare integers are interpreted as milliseconds.
+required_acks: -1          # 0 = none, 1 = leader, -1 = all in-sync replicas
+async: false               # fire-and-forget writes; leave false in production
+batch_size: 100
+batch_bytes: 1048576
+batch_timeout: 100ms
+read_timeout: 10s
+write_timeout: 10s
+max_attempts: 3            # per-write kafka-go attempts
+compression: snappy        # none | gzip | snappy | lz4 | zstd
+allow_auto_topic_creation: false
+
+# Application-level retry with exponential backoff, on top of max_attempts.
+retry:
+  max_attempts: 5
+  backoff_min: 200ms
+  backoff_max: 10s
+
+# Transport security for this stream. Omit the whole section for PLAINTEXT
+# (or to fall back to the legacy KAFKA_* environment variables).
+security:
+  protocol: SASL_SSL       # PLAINTEXT | SSL | SASL_SSL | SASL_PLAINTEXT
+  tls:
+    ca_file: /etc/kafka/ca.pem
+    # cert_file: /etc/kafka/client.pem   # mTLS client certificate
+    # key_file: /etc/kafka/client-key.pem
+    insecure_skip_verify: false
+  sasl:
+    mechanism: SCRAM-SHA-512         # PLAIN | SCRAM-SHA-256 | SCRAM-SHA-512
+    username: kine-egress
+    # Do NOT put passwords in this file; use one of:
+    password_env: KAFKA_EGRESS_SASL_PASSWORD   # read from environment variable
+    # password_file: /run/secrets/kafka-egress-password
+
+# Dead-letter queue for change events that cannot be published after all
+# retries. The DLQ topic must differ from the egress topic.
+dlq:
+  brokers:
+    - kafka-1.example.com:9092
+  topic: kine-egress-dlq
+  required_acks: -1
+  security:
+    protocol: SASL_SSL
+    tls:
+      ca_file: /etc/kafka/ca.pem
+    sasl:
+      mechanism: SCRAM-SHA-512
+      username: kine-egress
+      password_env: KAFKA_EGRESS_SASL_PASSWORD

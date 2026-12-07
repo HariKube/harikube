@@ -1,0 +1,7 @@
+# Outbound (egress) stream config for the Kafka integration test.
+# Mounted into the kine container and referenced via KAFKA_EGRESS_FILE.
+brokers:
+  - 172.17.0.1:9092
+topic: outgoing
+required_acks: -1         # wait for all in-sync replicas
+batch_timeout: 10ms

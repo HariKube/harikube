@@ -15,9 +15,9 @@ _deploy:
 	kubectl wait -n cert-manager --for=jsonpath='{.status.readyReplicas}'=1 deployment/cert-manager-webhook --timeout=2m
 	sleep 5
 
-	kubectl apply -f https://github.com/HariKube/api-extension/releases/download/rc-v1.0.0-5/bundle-config-rc-v1.0.0-5.yaml
-	kubectl apply -f https://github.com/HariKube/api-extension/releases/download/rc-v1.0.0-5/bundle-rc-v1.0.0-5.yaml
-	kubectl apply -f https://github.com/HariKube/serverless-kube-watch-trigger/releases/download/rc-v1.0.0-13/bundle-rc-v1.0.0-13.yaml
+	kubectl apply -f https://github.com/HariKube/api-extension/releases/download/rc-v1.0.0-5/bundle-config-rc-v1.0.0-6.yaml
+	kubectl apply -f https://github.com/HariKube/api-extension/releases/download/rc-v1.0.0-5/bundle-rc-v1.0.0-6.yaml
+	kubectl apply -f https://github.com/HariKube/serverless-kube-watch-trigger/releases/download/rc-v1.0.0-14/bundle-rc-v1.0.0-14.yaml
 
 	kubectl wait -n harikube --for=jsonpath='{.status.readyReplicas}'=1 deployment/api-extension-controller-manager --timeout=2m
 	kubectl wait -n serverless-kube-watch-trigger-system --for=jsonpath='{.status.readyReplicas}'=1 deployment/serverless-kube-watch-trigger-controller-manager --timeout=2m
