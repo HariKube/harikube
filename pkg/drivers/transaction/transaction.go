@@ -159,9 +159,9 @@ LOOP:
 		}
 	}
 
-	if txErr == nil {
-		if err := tx.Rollback(); err != nil {
-			return currRev, errors.Join(txErr, err, rpctypes.ErrGRPCTooManyOps)
+	if txErr != nil {
+		if rbErr := tx.Rollback(); rbErr != nil {
+			return currRev, errors.Join(txErr, rbErr, rpctypes.ErrGRPCTooManyOps)
 		}
 
 		return currRev, errors.Join(txErr, rpctypes.ErrGRPCTooManyOps)

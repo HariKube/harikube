@@ -16,10 +16,6 @@ func RegisterProducer(producer string, event MessageProducer) {
 	steramProducers[producer] = append(steramProducers[producer], event)
 }
 
-func GetProducers(producer string) []MessageProducer {
-	return steramProducers[producer]
-}
-
 func SendMessage(producer string, events server.Events) {
 	for e := range events {
 		for i := range steramProducers[producer] {

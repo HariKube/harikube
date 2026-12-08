@@ -39,43 +39,21 @@ const (
 )
 
 // loadKafkaIngressConfig loads the inbound (consumer) stream configuration.
-// KAFKA_INGRESS_FILE pointing at a YAML/JSON config file takes precedence; the
-// deprecated base64-encoded JSON in KAFKA_INGRESS (+KAFKA_INGRESS_DLQ) is kept
-// as a backwards-compatible fallback. Returns nil when ingress is disabled.
+// KAFKA_INGRESS_FILE must point at a YAML/JSON config file. Returns nil when
+// ingress is disabled.
 func loadKafkaIngressConfig() (*streams.ConsumerConfig, error) {
 	if path := strings.TrimSpace(os.Getenv("KAFKA_INGRESS_FILE")); path != "" {
 		return streams.LoadConsumerConfigFile(path)
-	}
-	if enc, ok := os.LookupEnv("KAFKA_INGRESS"); ok {
-		logrus.Warnf("KAFKA_INGRESS base64-JSON configuration is deprecated; use KAFKA_INGRESS_FILE instead")
-		return streams.LoadLegacyConsumerConfig(enc, os.Getenv("KAFKA_INGRESS_DLQ"))
 	}
 	return nil, nil
 }
 
 // loadKafkaEgressConfig loads the outbound (producer) stream configuration.
-// KAFKA_EGRESS_FILE pointing at a YAML/JSON config file takes precedence; the
-// deprecated base64-encoded JSON in KAFKA_EGRESS (or legacy misspelling
-// KAFKA_ENGRESS, +KAFKA_EGRESS_DLQ/KAFKA_ENGRESS_DLQ) is kept as a
-// backwards-compatible fallback. Returns nil when egress is disabled.
+// KAFKA_EGRESS_FILE must point at a YAML/JSON config file. Returns nil when
+// egress is disabled.
 func loadKafkaEgressConfig() (*streams.ProducerConfig, error) {
 	if path := strings.TrimSpace(os.Getenv("KAFKA_EGRESS_FILE")); path != "" {
 		return streams.LoadProducerConfigFile(path)
-	}
-	if path := strings.TrimSpace(os.Getenv("KAFKA_ENGRESS_FILE")); path != "" {
-		return streams.LoadProducerConfigFile(path)
-	}
-	enc, ok := os.LookupEnv("KAFKA_EGRESS")
-	if !ok {
-		enc, ok = os.LookupEnv("KAFKA_ENGRESS")
-	}
-	if ok {
-		logrus.Warnf("KAFKA_EGRESS base64-JSON configuration is deprecated; use KAFKA_EGRESS_FILE instead")
-		dlq := os.Getenv("KAFKA_EGRESS_DLQ")
-		if dlq == "" {
-			dlq = os.Getenv("KAFKA_ENGRESS_DLQ")
-		}
-		return streams.LoadLegacyProducerConfig(enc, dlq)
 	}
 	return nil, nil
 }

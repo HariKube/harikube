@@ -6,7 +6,6 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"math/big"
@@ -393,105 +392,6 @@ security:
 	}
 	if d.SASLMechanism == nil {
 		t.Fatal("expected SASL mechanism from security section")
-	}
-}
-
-// Tests for the legacy base64-JSON environment-based configuration, kept for
-// backwards compatibility.
-
-func mustBase64Config(t *testing.T, m map[string]interface{}) string {
-	b, err := json.Marshal(m)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return base64.StdEncoding.EncodeToString(b)
-}
-
-func TestGetReaderCountFromConfig_LegacyDefaultsWhenZero(t *testing.T) {
-	enc := mustBase64Config(t, map[string]interface{}{
-		"brokers": []string{"127.0.0.1:9092"},
-		"topic":   "test",
-		"readers": 0,
-	})
-	count, err := GetReaderCountFromConfig(enc)
-	if err != nil {
-		t.Fatalf("GetReaderCountFromConfig returned error: %v", err)
-	}
-	if count != 1 {
-		t.Fatalf("expected reader count to default to 1 when configured 0, got %d", count)
-	}
-}
-
-func TestGetReaderCountFromConfig_LegacyDefaultsWhenNegative(t *testing.T) {
-	enc := mustBase64Config(t, map[string]interface{}{
-		"brokers": []string{"127.0.0.1:9092"},
-		"topic":   "test",
-		"readers": -5,
-	})
-	count, err := GetReaderCountFromConfig(enc)
-	if err != nil {
-		t.Fatalf("GetReaderCountFromConfig returned error: %v", err)
-	}
-	if count != 1 {
-		t.Fatalf("expected reader count to default to 1 when configured negative, got %d", count)
-	}
-}
-
-func TestGetReaderCountFromConfig_LegacyPreservesPositive(t *testing.T) {
-	enc := mustBase64Config(t, map[string]interface{}{
-		"brokers": []string{"127.0.0.1:9092"},
-		"topic":   "test",
-		"readers": 3,
-	})
-	count, err := GetReaderCountFromConfig(enc)
-	if err != nil {
-		t.Fatalf("GetReaderCountFromConfig returned error: %v", err)
-	}
-	if count != 3 {
-		t.Fatalf("expected reader count to be preserved when configured positive (3), got %d", count)
-	}
-}
-
-func TestLoadLegacyConsumerConfig_Valid(t *testing.T) {
-	enc := mustBase64Config(t, map[string]interface{}{
-		"brokers": []string{"127.0.0.1:9092"},
-		"topic":   "test",
-		"readers": 2,
-	})
-	cfg, err := LoadLegacyConsumerConfig(enc, "")
-	if err != nil {
-		t.Fatalf("LoadLegacyConsumerConfig returned error: %v", err)
-	}
-	if got := cfg.ReaderCount(); got != 2 {
-		t.Fatalf("expected reader count 2, got %d", got)
-	}
-}
-
-func TestBuildKafkaDialer_LegacyEnv(t *testing.T) {
-	t.Setenv("KAFKA_PROTOCOL", "PLAINTEXT")
-	d, err := BuildKafkaDialerFromEnv()
-	if err != nil {
-		t.Fatalf("expected no error for legacy PLAINTEXT, got: %v", err)
-	}
-	if d == nil || d.TLS != nil || d.SASLMechanism != nil {
-		t.Fatal("expected plain dialer for legacy PLAINTEXT")
-	}
-
-	t.Setenv("KAFKA_PROTOCOL", "SASL_SSL")
-	t.Setenv("KAFKA_SASL_MECHANISM", "PLAIN")
-	t.Setenv("KAFKA_SASL_USERNAME", "user")
-	t.Setenv("KAFKA_SASL_PASSWORD", "pass")
-	d, err = BuildKafkaDialerFromEnv()
-	if err != nil {
-		t.Fatalf("expected no error for legacy SASL_SSL, got: %v", err)
-	}
-	if d.SASLMechanism == nil {
-		t.Fatal("expected SASL mechanism for legacy SASL_SSL")
-	}
-
-	t.Setenv("KAFKA_PROTOCOL", "NO_SUCH_PROTOCOL")
-	if _, err := BuildKafkaDialerFromEnv(); err == nil {
-		t.Fatal("expected error for invalid legacy protocol, got nil")
 	}
 }
 
