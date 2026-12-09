@@ -18,7 +18,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/sirupsen/logrus"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 const (
@@ -36,7 +35,7 @@ var (
 		SELECT current_rev, compact_rev, %s
 		FROM (%s) AS current, (%s) AS compact, kine
 		INNER JOIN (%s) AS mkv USING (id)
-		WHERE (deleted = 0 OR ?) %%%%s
+		WHERE (deleted = 0 OR ?)
 		ORDER BY name ASC
 		`
 	CurrentRevSQL  = `SELECT MAX(id) AS current_rev FROM kine`
@@ -65,12 +64,7 @@ type ConnectionPoolConfig struct {
 type Generic struct {
 	sync.Mutex
 
-	InsertLabelSQL    *query.Named
-	InsertFieldsSQL   *query.Named
-	InsertOwnerSQL    *query.Named
-	GetOwnedSQL       *query.Named
-	GetUIDSQL         *query.Named
-	SelectorLookupSQL string
+	SelectorQueries // HariKube: fork selector/metadata queries
 
 	LockWrites              bool
 	LastInsertID            bool
@@ -198,24 +192,7 @@ func OpenDB(ctx context.Context, wg *sync.WaitGroup, driverName string, connecto
 		metricsRegisterer.MustRegister(collectors.NewDBStatsCollector(db, "kine"))
 	}
 
-	return &Generic{
-		InsertLabelSQL: query.New(`INSERT INTO kine_labels(kine_id, kine_name, name, value)
-			values(?, ?, ?, ?)`, paramCharacter, numbered, "InsertLabel"),
-		InsertFieldsSQL: query.New(`INSERT INTO kine_fields(kine_id, kine_name, value)
-			values(?, ?, ?)`, paramCharacter, numbered, "InsertFields"),
-		InsertOwnerSQL: query.New(`INSERT INTO kine_owners(kine_id, owner, block_owner_deletion)
-			values(?, ?, ?)`, paramCharacter, numbered, "InsertOwner"),
-		GetOwnedSQL: query.New(`
-			SELECT s.id, s.name, s.uid, s.create_revision, s.value, COALESCE(s.block_owner_deletion, 0) FROM (
-				SELECT MAX(k.id) AS id, k.name, k.uid, k.create_revision, k.value, k.deleted, ko.block_owner_deletion
-				FROM kine_owners AS ko
-				INNER JOIN kine AS k ON k.id = ko.kine_id
-				WHERE ko.owner = ?
-				GROUP BY k.name
-				HAVING k.deleted = 0
-			) AS s`, paramCharacter, numbered, "GetOwned"),
-		GetUIDSQL: query.New(`SELECT id, name, deleted, create_revision, value FROM kine WHERE uid = ? ORDER BY id DESC LIMIT 1`, paramCharacter, numbered, "GetUID"),
-
+	return withSelectorQueries(&Generic{ // HariKube: fork selector/metadata queries
 		DB: db,
 
 		ListCurrentSQL:          query.New(fmt.Sprintf(listSQL, ""), paramCharacter, numbered, "ListCurrent"),
@@ -245,14 +222,14 @@ func OpenDB(ctx context.Context, wg *sync.WaitGroup, driverName string, connecto
 			SELECT (%s), COUNT(id)
 			FROM kine
 			INNER JOIN (%s) AS mkv USING (id)
-			WHERE (deleted = 0 OR ?) %%s`,
+			WHERE (deleted = 0 OR ?)`,
 			CurrentRevSQL, fmt.Sprintf(BetweenNameSQL, "")), paramCharacter, numbered, "CountCurrent"),
 
 		CountRevisionSQL: query.New(fmt.Sprintf(`
 			SELECT (%s), (%s), COUNT(id)
 			FROM kine
 			INNER JOIN (%s) AS mkv USING (id)
-			WHERE (deleted = 0 OR ?) %%s`,
+			WHERE (deleted = 0 OR ?)`,
 			CurrentRevSQL, CompactRevSQL, fmt.Sprintf(BetweenNameSQL, "AND id <= ?")), paramCharacter, numbered, "CountRevision"),
 
 		AfterOldValSQL: query.New(fmt.Sprintf(`
@@ -290,20 +267,20 @@ func OpenDB(ctx context.Context, wg *sync.WaitGroup, driverName string, connecto
 			paramCharacter, numbered, "UpdateCompact"),
 
 		InsertLastInsertIDSQL: query.New(`
-			INSERT INTO kine(name, uid, created, deleted, create_revision, prev_revision, lease, value, old_value)
-			SELECT ?, ?, ?, ?, ?, ?, ?, ?, (SELECT value FROM kine WHERE id = ?) AS old_value`,
+			INSERT INTO kine(name, created, deleted, create_revision, prev_revision, lease, value, old_value)
+			SELECT ?, ?, ?, ?, ?, ?, ?, (SELECT value FROM kine WHERE id = ?) AS old_value`,
 			paramCharacter, numbered, "InsertLastInsertID"),
 
 		InsertSQL: query.New(`
-			INSERT INTO kine(name, uid, created, deleted, create_revision, prev_revision, lease, value, old_value)
-			SELECT ?, ?, ?, ?, ?, ?, ?, ?, (SELECT value FROM kine WHERE id = ?) AS old_value RETURNING id`,
+			INSERT INTO kine(name, created, deleted, create_revision, prev_revision, lease, value, old_value)
+			SELECT ?, ?, ?, ?, ?, ?, ?, (SELECT value FROM kine WHERE id = ?) AS old_value RETURNING id`,
 			paramCharacter, numbered, "Insert"),
 
 		FillSQL: query.New(`
-			INSERT INTO kine(id, name, uid, created, deleted, create_revision, prev_revision, lease, value, old_value)
-			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			INSERT INTO kine(id, name, created, deleted, create_revision, prev_revision, lease, value, old_value)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			paramCharacter, numbered, "Fill"),
-	}, err
+	}, paramCharacter, numbered), err // HariKube: fork selector/metadata queries
 }
 
 func (d *Generic) query(ctx context.Context, sql *query.Named, args ...any) (result *sql.Rows, err error) {
@@ -392,167 +369,8 @@ func (d *Generic) DeleteRevision(ctx context.Context, revision int64) error {
 	return err
 }
 
-func (d *Generic) ListCurrent(ctx context.Context, key, end string, limit int64, includeDeleted, keysOnly bool, labelSelector, fieldSelector string) (*sql.Rows, error) {
-	var sql *query.Named
-	if end == "" {
-		if keysOnly {
-			sql = d.GetSingleSQL
-		} else {
-			sql = d.GetSingleValSQL
-		}
-		return d.query(ctx, sql, key, includeDeleted)
-	}
-
-	args := []any{
-		key,
-		end,
-		includeDeleted,
-	}
-
-	var selectors string
-	if labelSelector != "" || fieldSelector != "" {
-		sql := d.ListCurrentSQL
-		if !keysOnly {
-			sql = d.ListCurrentValSQL
-		}
-		var err error
-		selectors, args, err = renderSelectorsWhere(sql.String(), key, labelSelector, fieldSelector, args, d.SelectorLookupSQL)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	if keysOnly {
-		sql = &query.Named{Query: fmt.Sprintf(d.ListCurrentSQL.String(), selectors)}
-	} else {
-		sql = &query.Named{Query: fmt.Sprintf(d.ListCurrentValSQL.String(), selectors)}
-	}
-	if limit > 0 {
-		sql = sql.Appendf("LIMIT %d", limit)
-	}
-	return d.query(ctx, sql, args...)
-}
-
-func (d *Generic) List(ctx context.Context, key, end string, limit, revision int64, includeDeleted, keysOnly bool, labelSelector, fieldSelector string) (*sql.Rows, error) {
-	var sql *query.Named
-	if end == "" {
-		args := []any{
-			key,
-			revision,
-			includeDeleted,
-		}
-
-		var selectors string
-		if labelSelector != "" || fieldSelector != "" {
-			sql := d.ListRevisionStartSQL
-			if !keysOnly {
-				sql = d.ListRevisionStartValSQL
-			}
-			var err error
-			selectors, args, err = renderSelectorsWhere(sql.String(), key, labelSelector, fieldSelector, args, d.SelectorLookupSQL)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if keysOnly {
-			sql = &query.Named{Query: fmt.Sprintf(d.ListRevisionStartSQL.String(), selectors)}
-		} else {
-			sql = &query.Named{Query: fmt.Sprintf(d.ListRevisionStartValSQL.String(), selectors)}
-		}
-		if limit > 0 {
-			sql = sql.Appendf("LIMIT %d", limit)
-		}
-
-		return d.query(ctx, sql, args...)
-	}
-
-	args := []any{
-		key,
-		end,
-		revision,
-		includeDeleted,
-	}
-
-	var selectors string
-	if labelSelector != "" || fieldSelector != "" {
-		sql := d.GetRevisionAfterSQL
-		if !keysOnly {
-			sql = d.GetRevisionAfterValSQL
-		}
-		var err error
-		selectors, args, err = renderSelectorsWhere(sql.String(), key, labelSelector, fieldSelector, args, d.SelectorLookupSQL)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if keysOnly {
-		sql = &query.Named{Query: fmt.Sprintf(d.GetRevisionAfterSQL.String(), selectors)}
-	} else {
-		sql = &query.Named{Query: fmt.Sprintf(d.GetRevisionAfterValSQL.String(), selectors)}
-	}
-	if limit > 0 {
-		sql = sql.Appendf("LIMIT %d", limit)
-	}
-	return d.query(ctx, sql, args...)
-}
-
-func (d *Generic) CountCurrent(ctx context.Context, key, end string, labelSelector, fieldSelector string) (int64, int64, error) {
-	var (
-		rev sql.NullInt64
-		id  int64
-	)
-
-	args := []any{
-		key,
-		end,
-		false,
-	}
-
-	var selectors string
-	if labelSelector != "" || fieldSelector != "" {
-		var err error
-		selectors, args, err = renderSelectorsWhere(d.CountCurrentSQL.String(), key, labelSelector, fieldSelector, args, d.SelectorLookupSQL)
-		if err != nil {
-			return 0, 0, err
-		}
-	}
-
-	sql := &query.Named{Query: fmt.Sprintf(d.CountCurrentSQL.String(), selectors)}
-
-	row := d.queryRow(ctx, sql, args...)
-	err := row.Scan(&rev, &id)
-	return rev.Int64, id, err
-}
-
-func (d *Generic) Count(ctx context.Context, key, end string, revision int64, labelSelector, fieldSelector string) (int64, int64, int64, error) {
-	var (
-		rev     sql.NullInt64
-		compact sql.NullInt64
-		id      int64
-	)
-
-	args := []any{
-		key,
-		end,
-		revision,
-		false,
-	}
-
-	var selectors string
-	if labelSelector != "" || fieldSelector != "" {
-		var err error
-		selectors, args, err = renderSelectorsWhere(d.CountRevisionSQL.String(), key, labelSelector, fieldSelector, args, d.SelectorLookupSQL)
-		if err != nil {
-			return 0, 0, 0, err
-		}
-	}
-
-	sql := &query.Named{Query: fmt.Sprintf(d.CountRevisionSQL.String(), selectors)}
-
-	row := d.queryRow(ctx, sql, args...)
-	err := row.Scan(&rev, &compact, &id)
-	return rev.Int64, compact.Int64, id, err
-}
+// HariKube: ListCurrent, List, CountCurrent and Count omitted here; fork versions
+// (label/field selector push-down) live in selectors_ext.go.
 
 func (d *Generic) CurrentRevision(ctx context.Context) (int64, error) {
 	var id int64
@@ -587,118 +405,13 @@ func (d *Generic) After(ctx context.Context, key, end string, rev, limit int64) 
 	return d.query(ctx, sql, key, end, rev)
 }
 
-func (d *Generic) Fill(ctx context.Context, revision int64) error {
-	_, err := d.execute(ctx, d.FillSQL, revision, fmt.Sprintf("gap-%d", revision), "", 0, 1, 0, 0, 0, nil, nil)
-	return err
-}
+// HariKube: Fill omitted here; fork version (uid column) lives in selectors_ext.go.
 
 func (d *Generic) IsFill(key string) bool {
 	return strings.HasPrefix(key, "gap-")
 }
 
-//nolint:revive
-func (d *Generic) Insert(ctx context.Context, key string, create, delete bool, createRevision, previousRevision int64, ttl int64, value, prevValue []byte) (id int64, err error) {
-	if d.TranslateErr != nil {
-		defer func() {
-			if err != nil {
-				err = d.TranslateErr(err)
-			}
-		}()
-	}
-
-	var g generic = d
-	obj, uid, labels, fieldsSet, owners, finalizers, dErr := decodeObject(key, value)
-	if dErr != nil {
-		err = dErr
-
-		return
-	}
-
-	if _, ok := labels["skip-controller-manager-metadata-caching"]; ok && !create && len(finalizers) == 1 && finalizers[0] == metav1.FinalizerOrphanDependents {
-		delete = true
-	}
-
-	if len(value) > 0 && (len(labels) > 0 || !fieldsSet.AsSelector().Empty() || len(owners) > 0 || delete) {
-		var t server.Transaction
-		if at := ctx.Value(txKey); at != nil {
-			t = at.(server.Transaction)
-		} else {
-			var tbErr error
-			t, tbErr = d.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
-			if tbErr != nil {
-				err = tbErr
-
-				return
-			}
-		}
-
-		g = t.(generic)
-		defer func() {
-			if ctx.Value(txKey) == nil && err != nil {
-				if rbErr := t.Rollback(); rbErr != nil {
-					err = errors.Join(err, rbErr)
-				}
-
-				return
-			}
-
-			if err = t.InsertMetadata(ctx, id, key, createRevision, value, prevValue, obj, uid, labels, fieldsSet, owners, finalizers, delete); err != nil {
-				id = 0
-
-				return
-			}
-
-			if ctx.Value(txKey) == nil {
-				if err = t.Commit(); err != nil {
-					id = 0
-				}
-			}
-		}()
-	}
-
-	cVal := 0
-	dVal := 0
-	if create {
-		cVal = 1
-	}
-	if delete {
-		dVal = 1
-	}
-
-	if d.LastInsertID {
-		row, err := g.execute(ctx, d.InsertLastInsertIDSQL, key, uid, cVal, dVal, createRevision, previousRevision, ttl, value, previousRevision)
-		if err != nil {
-			return 0, err
-		}
-		return row.LastInsertId()
-	}
-
-	// Drivers without LastInsertID support may conflict on the serial id key when inserting rows,
-	// as the ID is reserved at the beginning of the implicit transaction, but does not become
-	// visible until the transaction completes, at which point we may have already created a gap fill record.
-	// Retry the insert if the driver indicates a retriable insert error, to avoid presenting a spurious
-	// duplicate key error to the client.
-	wait := strategy.Backoff(backoff.Linear(100 + time.Millisecond))
-	for i := uint(0); i < 20; i++ {
-		row := g.queryRow(ctx, d.InsertSQL, key, uid, cVal, dVal, createRevision, previousRevision, ttl, value, previousRevision)
-		err = row.Scan(&id)
-
-		if err != nil && d.InsertRetry != nil && d.InsertRetry(err) {
-			logrus.Warnf("Retriable insert error for key %v: %v", key, err)
-			metrics.InsertErrorsTotal.WithLabelValues("true").Inc()
-			wait(i)
-			continue
-		}
-
-		if err != nil && (d.TranslateErr == nil || d.TranslateErr(err) != server.ErrKeyExists) {
-			metrics.InsertErrorsTotal.WithLabelValues("false").Inc()
-			logrus.WithField("key", key).WithField("createRevision", createRevision).WithField("previousRevision", previousRevision).Errorf("Insert error for key %v: %v", key, err)
-		}
-
-		return id, err
-	}
-	return
-}
+// HariKube: Insert omitted here; fork version (uid column + metadata) lives in selectors_ext.go.
 
 func (d *Generic) GetSize(ctx context.Context) (int64, error) {
 	if d.GetSizeSQL == nil {

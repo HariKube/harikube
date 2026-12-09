@@ -42,19 +42,6 @@ func New() *cli.App {
 			EnvVars:     []string{"KINE_ENDPOINT"},
 		},
 		&cli.StringFlag{
-			Name:        "kubernetes-api-endpoint",
-			Usage:       "Kubernetes API server endpoint used by components (e.g., Kafka ingress dry-run gate).",
-			Destination: &config.KubernetesAPIEndpoint,
-			EnvVars:     []string{"KINE_KUBERNETES_API_ENDPOINT"},
-		},
-		&cli.IntFlag{
-			Name:        "kubernetes-api-validation-pool-size",
-			Usage:       "Size of the Kubernetes API dry-run validation pool used by Kafka ingress processing.",
-			Destination: &config.KubernetesAPIValidationPoolSize,
-			Value:       10,
-			EnvVars:     []string{"KINE_KUBERNETES_API_VALIDATION_POOL_SIZE"},
-		},
-		&cli.StringFlag{
 			Name:        "ca-file",
 			Usage:       "CA cert for DB connection.",
 			Destination: &config.BackendTLSConfig.CAFile,
@@ -222,13 +209,6 @@ func New() *cli.App {
 			Value:       500,
 			EnvVars:     []string{"KINE_POLL_BATCH_SIZE"},
 		},
-		&cli.Int64Flag{
-			Name:        "max-request-bytes",
-			Usage:       "Maximum etcd request size in bytes accepted by the gRPC server. Default is 16777216 (16 MiB).",
-			Destination: &config.MaxRequestBytes,
-			Value:       16 * 1024 * 1024,
-			EnvVars:     []string{"KINE_MAX_REQUEST_BYTES"},
-		},
 		&cli.StringFlag{
 			Name:        "peer-bind-address",
 			Usage:       "gRPC listen address (host:port) for the t4 peer WAL-streaming server. Empty means single-node mode. Example: 0.0.0.0:3380.",
@@ -301,6 +281,7 @@ func New() *cli.App {
 			EnvVars: []string{"KINE_DEBUG"},
 		},
 	}
+	app.Flags = append(app.Flags, forkFlags()...) // HariKube: fork CLI flags
 	app.Action = run
 	return app
 }

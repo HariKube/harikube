@@ -19,7 +19,7 @@ import (
 	"github.com/k3s-io/kine/pkg/dialer"
 	"github.com/k3s-io/kine/pkg/drivers"
 	"github.com/k3s-io/kine/pkg/drivers/generic"
-	"github.com/k3s-io/kine/pkg/drivers/transaction"
+	"github.com/k3s-io/kine/pkg/drivers/transaction" // HariKube: transactional backend wrapper
 	"github.com/k3s-io/kine/pkg/logstructured"
 	"github.com/k3s-io/kine/pkg/logstructured/sqllog"
 	"github.com/k3s-io/kine/pkg/query"
@@ -30,8 +30,7 @@ import (
 )
 
 const (
-	defaultDSN          = "postgres://postgres:postgres@localhost/"
-	separateHistoryFlag = "_kine_separate_history"
+	defaultDSN = "postgres://postgres:postgres@localhost/"
 )
 
 var (
@@ -40,7 +39,6 @@ var (
  			(
 				id BIGSERIAL PRIMARY KEY,
 				name text COLLATE "C",
-				uid VARCHAR(36),
 				created INTEGER,
 				deleted INTEGER,
 				create_revision BIGINT,
@@ -51,88 +49,23 @@ var (
  			);`,
 
 		`CREATE INDEX IF NOT EXISTS kine_name_index ON kine (name)`,
-		`CREATE INDEX IF NOT EXISTS kine_uid_index ON kine (uid)`,
 		`CREATE INDEX IF NOT EXISTS kine_name_id_index ON kine (name,id)`,
 		`CREATE INDEX IF NOT EXISTS kine_id_deleted_index ON kine (id,deleted)`,
 		`CREATE INDEX IF NOT EXISTS kine_prev_revision_index ON kine (prev_revision)`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS kine_name_prev_revision_uindex ON kine (name, prev_revision)`,
 		`CREATE INDEX IF NOT EXISTS kine_list_query_index on kine(name, id DESC, deleted)`,
-		`CREATE TABLE IF NOT EXISTS kine_labels
-			(
-				kine_id BIGINT,
-				kine_name VARCHAR(253),
-				name VARCHAR(63),
-				value VARCHAR(63),
-				FOREIGN KEY (kine_id) REFERENCES kine(id) ON DELETE CASCADE
-			)`,
-		`CREATE INDEX IF NOT EXISTS kine_labels_name_index ON kine_labels (kine_name, name, value)`,
-		`CREATE TABLE IF NOT EXISTS kine_fields
-			(
-				kine_id BIGINT NOT NULL,
-				kine_name VARCHAR(253),
-				kind_group_version VARCHAR(256),
-				value JSONB NOT NULL,
-				CONSTRAINT fk_kine_fields_kine FOREIGN KEY (kine_id) REFERENCES kine(id) ON DELETE CASCADE
-			);`,
-		`CREATE INDEX IF NOT EXISTS kine_fields_name_index ON kine_fields (kine_name)`,
-		`CREATE EXTENSION IF NOT EXISTS pg_trgm`,
-		`CREATE INDEX IF NOT EXISTS idx_kine_fields_value_trgm ON kine_fields USING GIN ((value::text) gin_trgm_ops)`,
-		`CREATE TABLE IF NOT EXISTS kine_owners
-			(
-				kine_id BIGINT,
-				owner VARCHAR(36),
-				block_owner_deletion INTEGER DEFAULT 0,
-				FOREIGN KEY (kine_id) REFERENCES kine(id) ON DELETE CASCADE
-			)`,
-		`CREATE INDEX IF NOT EXISTS kine_owners_owner_index ON kine_owners (owner)`,
 	}
 	schemaMigrations = []string{
 		`ALTER TABLE kine ALTER COLUMN id SET DATA TYPE BIGINT, ALTER COLUMN create_revision SET DATA TYPE BIGINT, ALTER COLUMN prev_revision SET DATA TYPE BIGINT; ALTER SEQUENCE kine_id_seq AS BIGINT`,
 		// It is important to set the collation to "C" to ensure that LIKE and COMPARISON
 		// queries use the index.
 		`ALTER TABLE kine ALTER COLUMN name SET DATA TYPE TEXT COLLATE "C" USING name::TEXT COLLATE "C"`,
-		`UPDATE kine_fields SET kine_id = 0 WHERE kine_id IS NULL`,
-		`UPDATE kine_fields SET value = '{}'::jsonb WHERE value IS NULL`,
-		`ALTER TABLE kine_fields 
-				ALTER COLUMN kine_id SET NOT NULL,
-				ALTER COLUMN value SET NOT NULL`,
-		`ALTER TABLE kine_fields DROP CONSTRAINT IF EXISTS kine_fields_kine_id_fkey`,
-		`ALTER TABLE kine_fields DROP CONSTRAINT IF EXISTS fk_kine_fields_kine`,
-		`ALTER TABLE kine_fields ADD CONSTRAINT fk_kine_fields_kine FOREIGN KEY (kine_id) REFERENCES kine(id) ON DELETE CASCADE`,
-		`DROP INDEX IF EXISTS kine_fields_value_index`,
-		`CREATE EXTENSION IF NOT EXISTS pg_trgm`,
-		`CREATE INDEX IF NOT EXISTS idx_kine_fields_value_trgm ON kine_fields USING GIN ((value::text) gin_trgm_ops)`,
-	}
-	historySchema = []string{
-		`CREATE TABLE IF NOT EXISTS kine_history
- 			(
-				id BIGINT PRIMARY KEY,
-				name text COLLATE "C",
-				uid VARCHAR(36),
-				created INTEGER,
-				deleted INTEGER,
-				create_revision BIGINT,
-				prev_revision BIGINT,
- 				lease INTEGER,
- 				value bytea,
- 				old_value bytea
- 			);`,
-		`CREATE OR REPLACE FUNCTION kine_archive_delete() RETURNS TRIGGER AS $$
-			BEGIN
-				INSERT INTO kine_history (id, name, uid, created, deleted, create_revision, prev_revision, lease, value, old_value)
-				VALUES (OLD.id, OLD.name, OLD.uid, OLD.created, OLD.deleted, OLD.create_revision, OLD.prev_revision, OLD.lease, OLD.value, OLD.old_value)
-				ON CONFLICT (id) DO NOTHING;
-				RETURN OLD;
-			END;
-		$$ LANGUAGE plpgsql`,
-		`DROP TRIGGER IF EXISTS kine_archive_delete ON kine`,
-		`CREATE TRIGGER kine_archive_delete BEFORE DELETE ON kine FOR EACH ROW EXECUTE FUNCTION kine_archive_delete()`,
 	}
 	createDB = `CREATE DATABASE "%s";`
 )
 
 func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, server.Backend, error) {
-	config, separateHistory, err := prepareConfig(cfg.DataSourceName, cfg.BackendTLSConfig)
+	config, separateHistory, err := prepareForkConfig(cfg.DataSourceName, cfg.BackendTLSConfig) // HariKube: strip _kine_separate_history DSN flag
 	if err != nil {
 		return false, nil, err
 	}
@@ -147,6 +80,7 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 		return false, nil, err
 	}
 
+	applyForkQueries(dialect) // HariKube: field selector lookup + GetOwned queries
 	dialect.GetSizeSQL = query.New(`SELECT pg_total_relation_size('kine')`, "$", true, "GetSize")
 	dialect.CompactSQL = query.New(`
 		DELETE FROM kine AS kv
@@ -165,16 +99,6 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 				kd.id <= $2
 		) AS ks
 		WHERE kv.id = ks.id`, "$", true, "Compact")
-	dialect.SelectorLookupSQL = "(value::text) LIKE CONCAT('%%', ?::TEXT, '%%')"
-	dialect.GetOwnedSQL = query.New(`
-		SELECT s.id, s.name, s.create_revision, s.value FROM (
-			SELECT DISTINCT ON (k.name)
-				k.id, k.name, k.create_revision, k.value, k.deleted
-			FROM kine_owners AS ko
-			LEFT JOIN kine AS k ON k.id = ko.kine_id
-			WHERE ko.owner = $1
-			ORDER BY k.name, k.id DESC
-		) AS s WHERE s.deleted = 0`, "$", true, "GetOwned")
 	dialect.FillRetryDuration = time.Millisecond + 5
 	dialect.InsertRetry = func(err error) bool {
 		if err, ok := err.(*pgconn.PgError); ok && err.Code == pgerrcode.UniqueViolation && err.ConstraintName == "kine_pkey" {
@@ -204,15 +128,19 @@ func New(ctx context.Context, wg *sync.WaitGroup, cfg *drivers.Config) (bool, se
 		}
 		return startKey
 	}
-	if err := setup(dialect.DB, separateHistory); err != nil {
+	applyForkSchema() // HariKube: fork DDL (uid, labels/fields/owners tables, migrations)
+	if err := setup(dialect.DB); err != nil {
+		return false, nil, err
+	}
+	if err := setupForkHistory(dialect.DB, separateHistory); err != nil { // HariKube: separate history table/trigger
 		return false, nil, err
 	}
 
 	dialect.Migrate(context.Background())
-	return true, transaction.New(logstructured.New(sqllog.New(dialect, cfg.CompactInterval, cfg.CompactIntervalJitter, cfg.CompactTimeout, cfg.CompactMinRetain, cfg.CompactBatchSize, cfg.PollBatchSize))), nil
+	return true, transaction.New(logstructured.New(sqllog.New(dialect, cfg.CompactInterval, cfg.CompactIntervalJitter, cfg.CompactTimeout, cfg.CompactMinRetain, cfg.CompactBatchSize, cfg.PollBatchSize))), nil // HariKube: transactional backend wrapper
 }
 
-func setup(db *sql.DB, separateHistory bool) error {
+func setup(db *sql.DB) error {
 	logrus.Infof("Configuring database table schema and indexes, this may take a moment...")
 	var version string
 	collationSupported := true
@@ -253,42 +181,7 @@ func setup(db *sql.DB, separateHistory bool) error {
 		}
 	}
 
-	if separateHistory {
-		if err := setupHistory(db, collationSupported); err != nil {
-			return err
-		}
-	} else if err := disableHistory(db); err != nil {
-		return err
-	}
-
 	logrus.Infof("Database tables and indexes are up to date")
-	return nil
-}
-
-func setupHistory(db *sql.DB, collationSupported bool) error {
-	for _, stmt := range historySchema {
-		if !collationSupported {
-			stmt = strings.ReplaceAll(stmt, ` COLLATE "C"`, "")
-		}
-		logrus.Tracef("SETUP EXEC HISTORY : %v", query.Strip(stmt))
-		if _, err := db.Exec(stmt); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-func disableHistory(db *sql.DB) error {
-	for _, stmt := range []string{
-		`DROP TRIGGER IF EXISTS kine_archive_delete ON kine`,
-		`DROP FUNCTION IF EXISTS kine_archive_delete()`,
-	} {
-		logrus.Tracef("SETUP EXEC HISTORY : %v", query.Strip(stmt))
-		if _, err := db.Exec(stmt); err != nil {
-			return err
-		}
-	}
 	return nil
 }
 
@@ -324,7 +217,7 @@ func createDBIfNotExist(ctx context.Context, config *pgx.ConnConfig, connector d
 	return nil
 }
 
-func prepareConfig(dataSourceName string, tlsInfo tls.Config) (*pgx.ConnConfig, bool, error) {
+func prepareConfig(dataSourceName string, tlsInfo tls.Config) (*pgx.ConnConfig, error) {
 	if len(dataSourceName) == 0 {
 		dataSourceName = defaultDSN
 	} else {
@@ -332,7 +225,7 @@ func prepareConfig(dataSourceName string, tlsInfo tls.Config) (*pgx.ConnConfig, 
 	}
 	u, err := util.ParseURL(dataSourceName)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	if len(u.Path) == 0 || u.Path == "/" {
 		u.Path = "/kubernetes"
@@ -344,12 +237,7 @@ func prepareConfig(dataSourceName string, tlsInfo tls.Config) (*pgx.ConnConfig, 
 
 	queryMap, err := url.ParseQuery(u.RawQuery)
 	if err != nil {
-		return nil, false, err
-	}
-	separateHistory := false
-	if _, ok := queryMap[separateHistoryFlag]; ok {
-		separateHistory = true
-		delete(queryMap, separateHistoryFlag)
+		return nil, err
 	}
 	// set up tls dsn
 	params := url.Values{}
@@ -375,10 +263,10 @@ func prepareConfig(dataSourceName string, tlsInfo tls.Config) (*pgx.ConnConfig, 
 	u.RawQuery = params.Encode()
 	config, err := pgx.ParseConfig(u.String())
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	config.DialFunc = dialer.CachingDialer.DialContext
-	return config, separateHistory, nil
+	return config, nil
 }
 
 func init() {

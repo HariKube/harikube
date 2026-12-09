@@ -78,7 +78,7 @@ func (t *transaction) Create(ctx context.Context, key string, value []byte, leas
 		return currRev, errors.Join(ErrMissingResources, server.ErrNotSupported)
 	}
 
-	tx, err := t.backend.Transaction(ctx)
+	tx, err := t.Transaction(ctx)
 	if err != nil {
 		return currRev, errors.Join(err, server.ErrGRPCUnhealthy)
 	}
@@ -178,20 +178,47 @@ func (t *transaction) Delete(ctx context.Context, key string, revision int64) (i
 	return t.backend.Delete(ctx, key, revision)
 }
 
-func (t *transaction) List(ctx context.Context, key, end string, limit, revision int64, keysOnly bool, labelSelector, fieldSelector string) (int64, []*server.KeyValue, error) {
-	return t.backend.List(ctx, key, end, limit, revision, keysOnly, labelSelector, fieldSelector)
+func (t *transaction) List(ctx context.Context, key, end string, limit, revision int64, keysOnly bool) (int64, []*server.KeyValue, error) {
+	return t.backend.List(ctx, key, end, limit, revision, keysOnly)
 }
 
-func (t *transaction) Count(ctx context.Context, key, end string, revision int64, labelSelector, fieldSelector string) (int64, int64, error) {
-	return t.backend.Count(ctx, key, end, revision, labelSelector, fieldSelector)
+func (t *transaction) Count(ctx context.Context, key, end string, revision int64) (int64, int64, error) {
+	return t.backend.Count(ctx, key, end, revision)
+}
+
+// ListSelector forwards to the wrapped backend's selector push-down, or lists
+// without selectors when the backend does not support them.
+func (t *transaction) ListSelector(ctx context.Context, key, end string, limit, revision int64, keysOnly bool, labelSelector, fieldSelector string) (int64, []*server.KeyValue, error) {
+	if sb, ok := t.backend.(server.SelectorBackend); ok {
+		return sb.ListSelector(ctx, key, end, limit, revision, keysOnly, labelSelector, fieldSelector)
+	}
+	return t.backend.List(ctx, key, end, limit, revision, keysOnly)
+}
+
+// CountSelector forwards to the wrapped backend's selector push-down, or
+// counts without selectors when the backend does not support them.
+func (t *transaction) CountSelector(ctx context.Context, key, end string, revision int64, labelSelector, fieldSelector string) (int64, int64, error) {
+	if sb, ok := t.backend.(server.SelectorBackend); ok {
+		return sb.CountSelector(ctx, key, end, revision, labelSelector, fieldSelector)
+	}
+	return t.backend.Count(ctx, key, end, revision)
+}
+
+// WatchSelector forwards to the wrapped backend's selector push-down, or
+// watches without selectors when the backend does not support them.
+func (t *transaction) WatchSelector(ctx context.Context, key, end string, revision int64, labelSelector, fieldSelector string) server.WatchResult {
+	if sb, ok := t.backend.(server.SelectorBackend); ok {
+		return sb.WatchSelector(ctx, key, end, revision, labelSelector, fieldSelector)
+	}
+	return t.backend.Watch(ctx, key, end, revision)
 }
 
 func (t *transaction) Update(ctx context.Context, key string, value []byte, revision, lease int64) (int64, *server.KeyValue, bool, error) {
 	return t.backend.Update(ctx, key, value, revision, lease)
 }
 
-func (t *transaction) Watch(ctx context.Context, key, end string, revision int64, labelSelector, fieldSelector string) server.WatchResult {
-	return t.backend.Watch(ctx, key, end, revision, labelSelector, fieldSelector)
+func (t *transaction) Watch(ctx context.Context, key, end string, revision int64) server.WatchResult {
+	return t.backend.Watch(ctx, key, end, revision)
 }
 
 func (t *transaction) DbSize(ctx context.Context) (int64, error) {
@@ -210,6 +237,20 @@ func (t *transaction) WaitForSyncTo(revision int64) {
 	t.backend.WaitForSyncTo(revision)
 }
 
-func (t *transaction) Transaction(ctx context.Context) (server.Transaction, error) {
-	return t.backend.Transaction(ctx)
+// txBackend is implemented by backends supporting explicit transactions.
+type txBackend interface {
+	Transaction(ctx context.Context) (server.Transaction, error)
 }
+
+func (t *transaction) Transaction(ctx context.Context) (server.Transaction, error) {
+	if tb, ok := t.backend.(txBackend); ok {
+		return tb.Transaction(ctx)
+	}
+	return nil, server.ErrNotSupported
+}
+
+var (
+	_ server.Backend         = (*transaction)(nil)
+	_ server.SelectorBackend = (*transaction)(nil)
+	_ txBackend              = (*transaction)(nil)
+)

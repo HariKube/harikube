@@ -16,8 +16,6 @@ import (
 	"github.com/k3s-io/kine/pkg/drivers/generic"
 	"github.com/k3s-io/kine/pkg/metrics"
 	"github.com/k3s-io/kine/pkg/server"
-	"github.com/k3s-io/kine/pkg/streams"
-	streamdrivers "github.com/k3s-io/kine/pkg/streams/drivers"
 	"github.com/k3s-io/kine/pkg/tls"
 	"github.com/k3s-io/kine/pkg/util"
 	"github.com/prometheus/client_golang/prometheus"
@@ -38,51 +36,34 @@ const (
 	maxSendBytes      = math.MaxInt32
 )
 
-// loadKafkaIngressConfig loads the inbound (consumer) stream configuration.
-// KAFKA_INGRESS_FILE must point at a YAML/JSON config file. Returns nil when
-// ingress is disabled.
-func loadKafkaIngressConfig() (*streams.ConsumerConfig, error) {
-	if path := strings.TrimSpace(os.Getenv("KAFKA_INGRESS_FILE")); path != "" {
-		return streams.LoadConsumerConfigFile(path)
-	}
-	return nil, nil
-}
-
-// loadKafkaEgressConfig loads the outbound (producer) stream configuration.
-// KAFKA_EGRESS_FILE must point at a YAML/JSON config file. Returns nil when
-// egress is disabled.
-func loadKafkaEgressConfig() (*streams.ProducerConfig, error) {
-	if path := strings.TrimSpace(os.Getenv("KAFKA_EGRESS_FILE")); path != "" {
-		return streams.LoadProducerConfigFile(path)
-	}
-	return nil, nil
-}
-
 type Config struct {
-	GRPCServer                      *grpc.Server
-	WaitGroup                       *sync.WaitGroup
-	Listener                        string
-	Endpoint                        string
+	GRPCServer            *grpc.Server
+	WaitGroup             *sync.WaitGroup
+	Listener              string
+	Endpoint              string
+	ConnectionPoolConfig  generic.ConnectionPoolConfig
+	ServerTLSConfig       tls.Config
+	BackendTLSConfig      tls.Config
+	MetricsRegisterer     prometheus.Registerer
+	NotifyInterval        time.Duration
+	EmulatedETCDVersion   string
+	CompactInterval       time.Duration
+	CompactIntervalJitter int
+	CompactTimeout        time.Duration
+	CompactMinRetain      int64
+	CompactBatchSize      int64
+	PollBatchSize         int64
+	LogFormat             string
+	PeerConfig            drivers.PeerConfig
+	S3Config              drivers.S3Config
+
+	// HariKube fork fields (BEGIN)
 	KubernetesAPIEndpoint           string
 	KubernetesAPIValidationPoolSize int
-	ConnectionPoolConfig            generic.ConnectionPoolConfig
-	ServerTLSConfig                 tls.Config
-	BackendTLSConfig                tls.Config
-	MetricsRegisterer               prometheus.Registerer
-	NotifyInterval                  time.Duration
-	EmulatedETCDVersion             string
-	CompactInterval                 time.Duration
-	CompactIntervalJitter           int
-	CompactTimeout                  time.Duration
-	CompactMinRetain                int64
-	CompactBatchSize                int64
-	PollBatchSize                   int64
-	LogFormat                       string
-	PeerConfig                      drivers.PeerConfig
-	S3Config                        drivers.S3Config
 	// MaxRequestBytes is the maximum etcd request size in bytes accepted by the
 	// gRPC server. Zero means etcd's default (embed.DefaultMaxRequestBytes).
 	MaxRequestBytes int64
+	// HariKube fork fields (END)
 }
 
 type ETCDConfig struct {
@@ -141,12 +122,8 @@ func Listen(ctx context.Context, config Config) (etcd ETCDConfig, rerr error) {
 			metrics.SQLTime,
 			metrics.CompactTotal,
 			metrics.InsertErrorsTotal,
-			metrics.KafkaConsumeTotal,
-			metrics.KafkaConsumeTime,
-			metrics.KafkaProduceTotal,
-			metrics.KafkaProduceTime,
-			metrics.KafkaProduceRetriesTotal,
 		)
+		registerKafkaMetrics(config.MetricsRegisterer) // HariKube: Kafka stream metrics
 	}
 
 	grpcServer, err := grpcServer(config)
@@ -166,36 +143,12 @@ func Listen(ctx context.Context, config Config) (etcd ETCDConfig, rerr error) {
 	if err := backend.Start(bctx); err != nil {
 		return ETCDConfig{}, fmt.Errorf("starting kine backend: %w", err)
 	}
-
-	if ingressConfig, err := loadKafkaIngressConfig(); err != nil {
-		return ETCDConfig{}, fmt.Errorf("loading Kafka ingress configuration: %w", err)
-	} else if ingressConfig != nil {
-		if err := streams.StartKafkaConsumer(ctx, wg, backend, ingressConfig, config.KubernetesAPIEndpoint, config.KubernetesAPIValidationPoolSize); err != nil {
-			return ETCDConfig{}, fmt.Errorf("creating Kafka consumer: %w", err)
-		}
-	}
-	if egressConfig, err := loadKafkaEgressConfig(); err != nil {
-		return ETCDConfig{}, fmt.Errorf("loading Kafka egress configuration: %w", err)
-	} else if egressConfig != nil {
-		kafkaProducer, err := streams.NewKafkaProducer(ctx, egressConfig)
-		if err != nil {
-			return ETCDConfig{}, fmt.Errorf("creating Kafka producer: %w", err)
-		}
-		streamdrivers.RegisterProducer("all", kafkaProducer)
-
-		// Graceful shutdown: on signal-context cancellation, close the writer
-		// so buffered batches flush before process exit. run() waits on wg.
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			<-ctx.Done()
-			if err := kafkaProducer.Close(); err != nil {
-				logrus.Errorf("Failed to close Kafka egress producer: %v", err)
-			}
-		}()
+	if err := startKafkaStreams(ctx, wg, backend, config); err != nil { // HariKube: Kafka ingress/egress
+		return ETCDConfig{}, err
 	}
 
 	// set up GRPC server and register services
+	backend = wrapCRDHooks(backend) // HariKube: CRD registration hooks
 	b := server.New(backend, endpointScheme(config), config.NotifyInterval, config.EmulatedETCDVersion)
 	b.Register(grpcServer)
 
@@ -310,7 +263,7 @@ func grpcServer(config Config) (*grpc.Server, error) {
 			Timeout: embed.DefaultGRPCKeepAliveTimeout,
 		}),
 		grpc.MaxConcurrentStreams(embed.DefaultMaxConcurrentStreams),
-		grpc.MaxRecvMsgSize(maxRecvBytes(config)),
+		grpc.MaxRecvMsgSize(maxRecvBytes(config)), // HariKube: configurable max request size
 		grpc.MaxSendMsgSize(maxSendBytes),
 	}
 
@@ -331,14 +284,6 @@ func grpcServer(config Config) (*grpc.Server, error) {
 	}
 
 	return grpc.NewServer(gopts...), nil
-}
-
-func maxRecvBytes(config Config) int {
-	maxRequestBytes := embed.DefaultMaxRequestBytes
-	if config.MaxRequestBytes > 0 {
-		maxRequestBytes = float64(config.MaxRequestBytes)
-	}
-	return int(maxRequestBytes) + grpcOverheadBytes
 }
 
 func unaryStatsInterceptor(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {

@@ -115,8 +115,12 @@ func TestSetupStreamsDeletedRowsToSeparateTable(t *testing.T) {
 	db := sql.OpenDB(connector)
 	defer db.Close()
 
-	if err := setup(db, false, false, true, false); err != nil {
+	applyForkSchema()
+	if err := setup(db, false, false, true); err != nil {
 		t.Fatalf("initial setup() failed: %v", err)
+	}
+	if err := setupForkHistory(db, false); err != nil {
+		t.Fatalf("initial setupForkHistory() failed: %v", err)
 	}
 
 	_, err = db.Exec(`INSERT INTO kine (id, name, created, deleted, create_revision, prev_revision, lease, value, old_value)
@@ -128,8 +132,11 @@ func TestSetupStreamsDeletedRowsToSeparateTable(t *testing.T) {
 		t.Fatalf("failed to seed kine rows: %v", err)
 	}
 
-	if err := setup(db, false, false, true, true); err != nil {
+	if err := setup(db, false, false, true); err != nil {
 		t.Fatalf("history setup() failed: %v", err)
+	}
+	if err := setupForkHistory(db, true); err != nil {
+		t.Fatalf("history setupForkHistory() failed: %v", err)
 	}
 
 	if got := historyRowCount(t, db, "kine"); got != 3 {
@@ -167,7 +174,7 @@ func TestSetupVacuumReclaimsDiskSpace(t *testing.T) {
 	}
 
 	// Run setup with VACUUM enabled (noStartupVacuum=false).
-	if err := setup(db, false, false, false, false); err != nil {
+	if err := setup(db, false, false, false); err != nil {
 		t.Fatalf("setup() failed: %v", err)
 	}
 
@@ -194,7 +201,7 @@ func TestSetupVacuumDisabledPreservesFileSize(t *testing.T) {
 	}
 
 	// Run setup with VACUUM disabled (noStartupVacuum=true).
-	if err := setup(db, false, false, true, false); err != nil {
+	if err := setup(db, false, false, true); err != nil {
 		t.Fatalf("setup() failed: %v", err)
 	}
 
