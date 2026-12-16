@@ -72,22 +72,23 @@ func (t *Tx) InsertMetadata(ctx context.Context, id int64, key string, createRev
 	foregroundGCNeeded := map[string]bool{}
 
 	if !delete {
-		var prevValueObj *unstructured.Unstructured = nil
+		var prevValueObj map[string]interface{}
+		var prevValueDecodeErr error
 		prevValueDecodeOnce := sync.Once{}
-		prevValueDecode := func() (*unstructured.Unstructured, error) {
+		prevValueDecode := func() (map[string]interface{}, error) {
 			if len(prevValue) == 0 {
 				return nil, nil
 			}
 
 			prevValueDecodeOnce.Do(func() {
-				prevValueObj = &unstructured.Unstructured{}
-				if _, _, err := unstructuredDecoder.Decode(prevValue, nil, prevValueObj); err != nil {
-					prevValueObj = nil
+				prevValueObj = map[string]interface{}{}
+				if err := jsoniterUseNumber.Unmarshal(prevValue, &prevValueObj); err != nil {
+					prevValueDecodeErr = errors.New("failed to decode previous value")
 				}
 			})
 
-			if prevValueObj == nil {
-				return nil, errors.New("failed to decode previous value")
+			if prevValueDecodeErr != nil {
+				return nil, prevValueDecodeErr
 			}
 
 			return prevValueObj, nil
@@ -98,13 +99,20 @@ func (t *Tx) InsertMetadata(ctx context.Context, id int64, key string, createRev
 				if prevValueObj, err := prevValueDecode(); err != nil {
 					return err
 				} else if prevValueObj != nil {
-					for i := range prevValueObj.GetOwnerReferences() {
-						por := prevValueObj.GetOwnerReferences()[i]
+					if prevOwnerReferences, ok := mapGet(prevValueObj, "metadata", "ownerReferences"); ok {
+						if refs, ok := prevOwnerReferences.([]interface{}); ok {
+							for _, ref := range refs {
+								por, ok := ref.(map[string]interface{})
+								if !ok {
+									continue
+								}
 
-						if por.UID == owner.UID &&
-							por.BlockOwnerDeletion != nil &&
-							*por.BlockOwnerDeletion {
-							foregroundGCNeeded[string(owner.UID)] = true
+								if types.UID(mapGetString(por, "uid")) == owner.UID {
+									if blockOwnerDeletion, ok := por["blockOwnerDeletion"].(bool); ok && blockOwnerDeletion {
+										foregroundGCNeeded[string(owner.UID)] = true
+									}
+								}
+							}
 						}
 					}
 				}
@@ -190,22 +198,38 @@ func (t *Tx) InsertMetadata(ctx context.Context, id int64, key string, createRev
 				continue
 			}
 
-			ownedObj := &unstructured.Unstructured{}
-			if _, _, err := unstructuredDecoder.Decode(ownedValue, nil, ownedObj); err != nil {
+			ownedObj := map[string]interface{}{}
+			if err := jsoniterUseNumber.Unmarshal(ownedValue, &ownedObj); err != nil {
 				return err
 			}
 
+			metadata := mapGetMap(ownedObj, "metadata")
+			if metadata == nil {
+				metadata = map[string]interface{}{}
+				ownedObj["metadata"] = metadata
+			}
+
+			ownerReferences := []interface{}{}
+			if refs, ok := metadata["ownerReferences"].([]interface{}); ok {
+				ownerReferences = refs
+			}
+
+			finalizers := []interface{}{}
+			if fs, ok := metadata["finalizers"].([]interface{}); ok {
+				finalizers = fs
+			}
+
+			deletionTimestamp := mapGetString(ownedObj, "metadata", "deletionTimestamp")
+
 			if orphan {
-				ownersToDelete := []int{}
-				for i := range ownedObj.GetOwnerReferences() {
-					if ownedObj.GetOwnerReferences()[i].UID == uid {
-						ownersToDelete = append(ownersToDelete, i)
+				filteredOwnerReferences := make([]interface{}, 0, len(ownerReferences))
+				for _, ref := range ownerReferences {
+					por, ok := ref.(map[string]interface{})
+					if !ok || types.UID(mapGetString(por, "uid")) != uid {
+						filteredOwnerReferences = append(filteredOwnerReferences, ref)
 					}
 				}
-
-				for _, i := range ownersToDelete {
-					ownedObj.SetOwnerReferences(append(ownedObj.GetOwnerReferences()[:i], ownedObj.GetOwnerReferences()[i+1:]...))
-				}
+				metadata["ownerReferences"] = filteredOwnerReferences
 
 				ownedNewValue, err := jsoniter.Marshal(ownedObj)
 				if err != nil {
@@ -225,18 +249,18 @@ func (t *Tx) InsertMetadata(ctx context.Context, id int64, key string, createRev
 						return err
 					}
 				}
-			} else if len(ownedObj.GetFinalizers()) == 0 {
+			} else if len(finalizers) == 0 {
 				if _, err := t.d.InsertWithPrev(context.WithValue(ctx, txKey, t), ownedKey, false, true, ownedCreateRevision, ownedId, 0, nil, ownedValue); err != nil {
 					return err
 				}
-			} else if ownedObj.GetDeletionTimestamp() != nil && foreground && ownedBlockOwnerDeletion {
+			} else if deletionTimestamp != "" && foreground && ownedBlockOwnerDeletion {
 				foregroundDeletionBlocked = true
-			} else if ownedObj.GetDeletionTimestamp() == nil {
+			} else if deletionTimestamp == "" {
 				if foreground && ownedBlockOwnerDeletion {
 					foregroundDeletionBlocked = true
 				}
 
-				ownedObj.SetDeletionTimestamp(&metav1.Time{Time: time.Now()})
+				metadata["deletionTimestamp"] = time.Now().UTC().Format(time.RFC3339)
 
 				ownedNewValue, err := jsoniter.Marshal(ownedObj)
 				if err != nil {

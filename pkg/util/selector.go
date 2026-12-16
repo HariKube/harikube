@@ -13,8 +13,6 @@ import (
 	"github.com/alphadose/haxmap"
 	goplural "github.com/gertd/go-pluralize"
 	jsoniter "github.com/json-iterator/go"
-	"github.com/ohler55/ojg/jp"
-	"github.com/ohler55/ojg/oj"
 	"github.com/sirupsen/logrus"
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
@@ -37,6 +35,7 @@ var (
 	customResourceKinds     = atomic.Pointer[[]string]{}
 	customResourceDefsOnce  sync.Once
 	pluralize               = goplural.NewClient()
+	jsoniterUseNumber       = jsoniter.Config{UseNumber: true}.Froze()
 )
 
 func init() {
@@ -486,19 +485,28 @@ func GetFieldsSetByObject(obj runtime.Object, value []byte) (fs fields.Set) {
 		if obj.Name != "" && strings.Contains(obj.APIVersion, "/") {
 			apiVer := strings.Split(obj.APIVersion, "/")
 			if customFields, ok := getCustomResourceDefs().Get(fmt.Sprintf("%s.%s/%s", apiVer[1], apiVer[0], pluralize.Plural(strings.ToLower(obj.Kind)))); ok {
-				obj, err := oj.ParseString(string(value))
-				if err != nil {
-					logrus.Fatalf("Object parse failed: %v", err)
+				var m map[string]interface{}
+				if err := jsoniterUseNumber.Unmarshal(value, &m); err != nil {
+					return fs
 				}
 
 				for _, field := range customFields {
-					query, err := jp.ParseString("$." + field)
-					if err != nil {
-						logrus.Fatalf("JSON query parse failed: %v", err)
+					var cur interface{} = m
+					found := true
+					for _, seg := range strings.Split(field, ".") {
+						node, ok := cur.(map[string]interface{})
+						if !ok {
+							found = false
+							break
+						}
+						cur, ok = node[seg]
+						if !ok {
+							found = false
+							break
+						}
 					}
-
-					if fiedlValue := query.Get(obj); len(fiedlValue) > 0 {
-						fs[field] = fmt.Sprintf("%v", fiedlValue[0])
+					if found {
+						fs[field] = fmt.Sprintf("%v", cur)
 					}
 				}
 			}

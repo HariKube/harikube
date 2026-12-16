@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	jsoniter "github.com/json-iterator/go"
 	"github.com/k3s-io/kine/pkg/server"
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -27,6 +28,14 @@ var (
 		kjson.SerializerOptions{Yaml: true, Pretty: false, Strict: false},
 	)
 )
+
+type resourceMetadata struct {
+	ResourceVersion string `json:"resourceVersion"`
+}
+
+type resourceMeta struct {
+	Metadata *resourceMetadata `json:"metadata"`
+}
 
 func New(backend server.Backend) server.Backend {
 	return &transaction{
@@ -89,28 +98,20 @@ func (t *transaction) Create(ctx context.Context, key string, value []byte, leas
 	var txErr error
 LOOP:
 	for key := range rawResources {
-		obj := &unstructured.Unstructured{}
-		if _, _, err := unstructuredDecoder.Decode(rawResources[key], nil, obj); err != nil {
+		meta := &resourceMeta{}
+		if err := jsoniter.Unmarshal(rawResources[key], meta); err != nil {
 			txErr = rpctypes.ErrGRPCTooManyOps
 
 			break LOOP
 		}
 
-		metadata, ok := obj.Object["metadata"]
-		if !ok {
+		if meta.Metadata == nil {
 			txErr = errors.Join(ErrMissingMetadata, rpctypes.ErrGRPCTooManyOps)
 
 			break LOOP
 		}
 
-		resourceVersion, ok := metadata.(map[string]interface{})["resourceVersion"]
-		if !ok {
-			txErr = errors.Join(ErrMissingResourceVersion, rpctypes.ErrGRPCTooManyOps)
-
-			break LOOP
-		}
-
-		revision, err := strconv.ParseInt(resourceVersion.(string), 10, 64)
+		revision, err := strconv.ParseInt(meta.Metadata.ResourceVersion, 10, 64)
 		if err != nil {
 			txErr = errors.Join(ErrMissingResourceVersion, rpctypes.ErrGRPCTooManyOps)
 
