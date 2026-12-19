@@ -51,6 +51,7 @@ var (
 				FOREIGN KEY (kine_id) REFERENCES kine(id) ON DELETE CASCADE
 			)`,
 		`CREATE INDEX IF NOT EXISTS kine_labels_name_index ON kine_labels (kine_name, name, value)`,
+		`CREATE INDEX IF NOT EXISTS kine_labels_id_index ON kine_labels (kine_id, name, value)`,
 		`CREATE TABLE IF NOT EXISTS kine_fields
 			(
 				kine_id INTEGER,

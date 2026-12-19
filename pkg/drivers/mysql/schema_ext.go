@@ -11,6 +11,7 @@ package mysql
 import (
 	cryptotls "crypto/tls"
 	"database/sql"
+	"errors"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/sirupsen/logrus"
@@ -54,6 +55,7 @@ var (
 				FOREIGN KEY (kine_id) REFERENCES kine(id) ON DELETE CASCADE
 			) ENGINE=InnoDB;`,
 		`CREATE INDEX kine_labels_name_index ON kine_labels (kine_name, name, value)`,
+		`CREATE INDEX kine_labels_id_index ON kine_labels (kine_id, name, value)`,
 		`CREATE TABLE IF NOT EXISTS kine_fields
 			(
 				kine_id BIGINT UNSIGNED NOT NULL,
@@ -88,6 +90,7 @@ var (
 			ADD CONSTRAINT fk_kine_fields_kine FOREIGN KEY (kine_id) REFERENCES kine(id) ON DELETE CASCADE,
 			ADD FULLTEXT INDEX idx_kine_fields_value_ft (value_text),
 			CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;`,
+		`CREATE INDEX kine_labels_id_index ON kine_labels (kine_id, name, value)`,
 	}
 	historySchema = []string{
 		`CREATE TABLE IF NOT EXISTS kine_history
@@ -129,9 +132,29 @@ func prepareForkConfig(dataSourceName string, tlsConfig *cryptotls.Config) (*mys
 	return config, separateHistory, nil
 }
 
+type sqlExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+func ensureForkIndexes(db sqlExecer) error {
+	stmt := "CREATE INDEX kine_labels_id_index ON kine_labels (kine_id, name, value)"
+	logrus.Tracef("SETUP EXEC : %v", query.Strip(stmt))
+	if _, err := db.Exec(stmt); err != nil {
+		var mysqlError *mysql.MySQLError
+		if errors.As(err, &mysqlError) && mysqlError.Number == 1061 {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
 // setupForkHistory creates the separate history table and archive trigger when
 // enabled, or drops the trigger otherwise.
 func setupForkHistory(db *sql.DB, separateHistory bool) error {
+	if err := ensureForkIndexes(db); err != nil {
+		return err
+	}
 	if separateHistory {
 		return setupHistory(db)
 	}

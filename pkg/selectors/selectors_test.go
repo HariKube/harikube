@@ -1,10 +1,13 @@
 package selectors
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/k3s-io/kine/pkg/server"
 	"github.com/k3s-io/kine/pkg/util"
+	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/labels"
 )
 
 func TestMatches_GoldenParity(t *testing.T) {
@@ -182,4 +185,201 @@ func kvKey(kv *server.KeyValue) string {
 		return "<nil>"
 	}
 	return kv.Key
+}
+
+func TestFilterEvents_DeleteTombstoneSemantics(t *testing.T) {
+	labelSelector := "app=match,env=prod"
+	fieldSelector := "metadata.name=pod-a"
+
+	podKV := func(name, app, env string) *server.KeyValue {
+		return &server.KeyValue{
+			Key: fmt.Sprintf("/registry/pods/default/%s", name),
+			Value: []byte(fmt.Sprintf(`{
+				"apiVersion":"v1",
+				"kind":"Pod",
+				"metadata":{"name":"%s","namespace":"default","labels":{"app":"%s","env":"%s"}}
+			}`, name, app, env)),
+		}
+	}
+
+	t.Run("non-matching delete event is dropped", func(t *testing.T) {
+		e := &server.Event{
+			Delete: true,
+			KV:     &server.KeyValue{Key: "/registry/pods/default/pod-a", Value: nil},
+			PrevKV: podKV("pod-a", "other", "prod"),
+		}
+		got := FilterEvents(server.Events{e}, labelSelector, fieldSelector)
+		if len(got) != 0 {
+			t.Fatalf("expected event to be dropped, got %d event(s)", len(got))
+		}
+	})
+
+	t.Run("matching delete event is kept", func(t *testing.T) {
+		e := &server.Event{
+			Delete: true,
+			KV:     &server.KeyValue{Key: "/registry/pods/default/pod-a", Value: nil},
+			PrevKV: podKV("pod-a", "match", "prod"),
+		}
+		got := FilterEvents(server.Events{e}, labelSelector, fieldSelector)
+		if len(got) != 1 || got[0] != e {
+			t.Fatal("expected matching delete event to be kept")
+		}
+	})
+
+	t.Run("nil KV tombstone still uses PrevKV", func(t *testing.T) {
+		nonMatch := &server.Event{
+			Delete: false,
+			KV:     nil,
+			PrevKV: podKV("pod-a", "other", "prod"),
+		}
+		if got := FilterEvents(server.Events{nonMatch}, labelSelector, fieldSelector); len(got) != 0 {
+			t.Fatalf("expected nil-KV tombstone with non-matching PrevKV to be dropped, got %d event(s)", len(got))
+		}
+
+		match := &server.Event{
+			Delete: false,
+			KV:     nil,
+			PrevKV: podKV("pod-a", "match", "prod"),
+		}
+		if got := FilterEvents(server.Events{match}, labelSelector, fieldSelector); len(got) != 1 || got[0] != match {
+			t.Fatal("expected nil-KV tombstone with matching PrevKV to be kept")
+		}
+	})
+
+	t.Run("delete without PrevKV keeps permissive fallback", func(t *testing.T) {
+		e := &server.Event{
+			Delete: true,
+			KV:     &server.KeyValue{Key: "/registry/pods/default/pod-a", Value: nil},
+			PrevKV: nil,
+		}
+		got := FilterEvents(server.Events{e}, labelSelector, fieldSelector)
+		if len(got) != 1 || got[0] != e {
+			t.Fatal("expected delete event without PrevKV to be kept by permissive fallback")
+		}
+	})
+
+	t.Run("non-delete empty KV.Value does not enter tombstone branch", func(t *testing.T) {
+		e := &server.Event{
+			Delete: false,
+			KV:     &server.KeyValue{Key: "/registry/pods/default/pod-a", Value: nil},
+			PrevKV: podKV("pod-a", "other", "prod"),
+		}
+
+		if got := FilterEvents(server.Events{e}, labelSelector, fieldSelector); len(got) != 1 || got[0] != e {
+			t.Fatal("expected single non-delete event with empty KV.Value to be kept via KV permissive fallback")
+		}
+
+		e2 := &server.Event{
+			Delete: false,
+			KV:     &server.KeyValue{Key: "/registry/pods/default/pod-a", Value: nil},
+			PrevKV: podKV("pod-a", "other", "prod"),
+		}
+		events := server.Events{e, e2}
+		if got := FilterEvents(events, labelSelector, fieldSelector); len(got) != 2 || got[0] != e || got[1] != e2 {
+			t.Fatalf("expected multi non-delete events with empty KV.Value to be kept via KV permissive fallback, got %d event(s)", len(got))
+		}
+	})
+
+	t.Run("non-delete transitions still match when either KV or PrevKV matches", func(t *testing.T) {
+		transitionIntoMatch := &server.Event{
+			Delete: false,
+			KV:     podKV("pod-a", "match", "prod"),
+			PrevKV: podKV("pod-a", "other", "prod"),
+		}
+		transitionOutOfMatch := &server.Event{
+			Delete: false,
+			KV:     podKV("pod-a", "other", "prod"),
+			PrevKV: podKV("pod-a", "match", "prod"),
+		}
+
+		got := FilterEvents(server.Events{transitionIntoMatch, transitionOutOfMatch}, labelSelector, fieldSelector)
+		if len(got) != 2 || got[0] != transitionIntoMatch || got[1] != transitionOutOfMatch {
+			t.Fatalf("expected both transition events to be kept, got %d event(s)", len(got))
+		}
+	})
+
+	t.Run("non-delete event with empty PrevKV does not vacuous-match", func(t *testing.T) {
+		e := &server.Event{
+			Delete: false,
+			KV:     podKV("pod-a", "other", "prod"),
+			PrevKV: &server.KeyValue{Key: "/registry/pods/default/pod-a", ModRevision: 9, Value: nil},
+		}
+
+		if got := FilterEvents(server.Events{e}, "app=match,env=prod", "metadata.name=pod-a"); len(got) != 0 {
+			t.Fatalf("expected single non-delete event with empty PrevKV to be dropped, got %d event(s)", len(got))
+		}
+
+		e2 := &server.Event{
+			Delete: false,
+			KV:     podKV("pod-a", "other", "prod"),
+			PrevKV: &server.KeyValue{Key: "/registry/pods/default/pod-a", ModRevision: 9, Value: nil},
+		}
+		events := server.Events{e, e2}
+		if got := FilterEvents(events, "app=match,env=prod", "metadata.name=pod-a"); len(got) != 0 {
+			t.Fatalf("expected multi non-delete events with empty PrevKV to be dropped, got %d event(s)", len(got))
+		}
+	})
+}
+
+func TestSelectorCacheReuse(t *testing.T) {
+	kv := &server.KeyValue{
+		Key: "/registry/pods/default/mypod",
+		Value: []byte(`{
+			"apiVersion":"v1",
+			"kind":"Pod",
+			"metadata":{"name":"mypod","namespace":"default","labels":{"app":"demo","env":"prod"}}
+		}`),
+	}
+
+	ls := "app=demo"
+	fs := "metadata.name=mypod"
+
+	labelSelectorCache.Delete(ls)
+	fieldSelectorCache.Delete(fs)
+
+	if !matches(kv, ls, fs) {
+		t.Fatal("expected initial match to succeed")
+	}
+
+	if _, ok := labelSelectorCache.Get(ls); !ok {
+		t.Fatalf("expected label selector cache to be populated for %q", ls)
+	}
+	if _, ok := fieldSelectorCache.Get(fs); !ok {
+		t.Fatalf("expected field selector cache to be populated for %q", fs)
+	}
+
+	sentinelLabel, err := labels.Parse("app=other")
+	if err != nil {
+		t.Fatalf("parse sentinel label selector: %v", err)
+	}
+	sentinelField, err := fields.ParseSelector("metadata.name=other")
+	if err != nil {
+		t.Fatalf("parse sentinel field selector: %v", err)
+	}
+
+	labelSelectorCache.Set(ls, sentinelLabel)
+	fieldSelectorCache.Set(fs, sentinelField)
+
+	if matches(kv, ls, "") {
+		t.Fatal("expected seeded label selector cache entry to be reused, not overwritten")
+	}
+	if matches(kv, "", fs) {
+		t.Fatal("expected seeded field selector cache entry to be reused, not overwritten")
+	}
+
+	cachedLabel, ok := labelSelectorCache.Get(ls)
+	if !ok {
+		t.Fatal("expected cached label selector after reuse check")
+	}
+	if !cachedLabel.Matches(labels.Set{"app": "other"}) || cachedLabel.Matches(labels.Set{"app": "demo"}) {
+		t.Fatal("expected pre-seeded label selector entry to remain unchanged")
+	}
+
+	cachedField, ok := fieldSelectorCache.Get(fs)
+	if !ok {
+		t.Fatal("expected cached field selector after reuse check")
+	}
+	if !cachedField.Matches(fields.Set{"metadata.name": "other"}) || cachedField.Matches(fields.Set{"metadata.name": "mypod"}) {
+		t.Fatal("expected pre-seeded field selector entry to remain unchanged")
+	}
 }

@@ -61,13 +61,13 @@ func (l *LogStructured) CountSelector(ctx context.Context, key, end string, revi
 }
 
 func (l *LogStructured) watchEvents(ctx context.Context, key, end string, labelSelector, fieldSelector string) <-chan server.Events {
+	if labelSelector == "" && fieldSelector == "" {
+		return l.log.Watch(ctx, key, end)
+	}
 	if sl, ok := l.log.(selectorLog); ok {
 		return sl.WatchSelector(ctx, key, end, labelSelector, fieldSelector)
 	}
 	in := l.log.Watch(ctx, key, end)
-	if labelSelector == "" && fieldSelector == "" {
-		return in
-	}
 	out := make(chan server.Events, 100)
 	go func() {
 		defer close(out)
@@ -111,7 +111,8 @@ func (l *LogStructured) WatchSelector(ctx context.Context, key, end string, revi
 		cancel()
 	}
 
-	logrus.Tracef("WATCH LIST key=%s rev=%d => rev=%d kvs=%d", key, revision, rev, len(kvs))
+	filteredKVs := selectors.FilterEvents(kvs, labelSelector, fieldSelector)
+	logrus.Tracef("WATCH LIST key=%s rev=%d => rev=%d kvs=%d filtered=%d", key, revision, rev, len(kvs), len(filteredKVs))
 
 	go func() {
 		lastRevision := revision
@@ -119,13 +120,15 @@ func (l *LogStructured) WatchSelector(ctx context.Context, key, end string, revi
 			lastRevision = rev
 		}
 
-		if len(kvs) > 0 {
-			result <- kvs
+		if len(filteredKVs) > 0 {
+			result <- filteredKVs
 		}
 
 		// always ensure we fully read the channel
 		for i := range readChan {
-			result <- filter(i, lastRevision)
+			if events := filter(i, lastRevision); len(events) > 0 {
+				result <- events
+			}
 		}
 		close(result)
 		cancel()

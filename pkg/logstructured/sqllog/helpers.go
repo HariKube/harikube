@@ -204,14 +204,16 @@ func filterEventBySelectors(kv *server.KeyValue, labelSelector, fieldSelector st
 
 	labelsMatch := true
 	if labelSelector != "" {
-		ls, _ := labelSelectorCache.GetOrSet(labelSelector, func() labels.Selector {
-			ls, err := labels.Parse(labelSelector)
+		ls, ok := labelSelectorCache.Get(labelSelector)
+		if !ok {
+			parsed, err := labels.Parse(labelSelector)
 			if err != nil {
-				return labels.Everything()
+				ls = labels.Everything()
+			} else {
+				ls = parsed
 			}
-
-			return ls
-		}(), cache.WithExpiration(time.Hour))
+			labelSelectorCache.Set(labelSelector, ls, cache.WithExpiration(time.Hour))
+		}
 
 		if ls != nil && !ls.Empty() {
 			labelsMatch = ls.Matches(labelsSetFromMap(m))
@@ -223,20 +225,23 @@ func filterEventBySelectors(kv *server.KeyValue, labelSelector, fieldSelector st
 
 	fieldsMatch := true
 	if fieldSelector != "" {
-		fs, _ := fieldSelectorCache.GetOrSet(fieldSelector, func() fields.Selector {
-			fs, err := fields.ParseSelector(fieldSelector)
+		fs, ok := fieldSelectorCache.Get(fieldSelector)
+		if !ok {
+			parsed, err := fields.ParseSelector(fieldSelector)
 			if err != nil {
-				return fields.Everything()
+				fs = fields.Everything()
+			} else {
+				fs = parsed
 			}
-
-			return fs
-		}(), cache.WithExpiration(time.Hour))
+			fieldSelectorCache.Set(fieldSelector, fs, cache.WithExpiration(time.Hour))
+		}
 
 		if fs != nil && !fs.Empty() {
 			fields := fieldsSetFromMap(kv.Key, m, kv.Value)
+			reqs := fs.Requirements()
 
 			matches := 0
-			for _, req := range fs.Requirements() {
+			for _, req := range reqs {
 				value := fields[req.Field]
 				switch req.Operator {
 				case selection.DoubleEquals, selection.Equals:
@@ -250,7 +255,7 @@ func filterEventBySelectors(kv *server.KeyValue, labelSelector, fieldSelector st
 				}
 			}
 
-			fieldsMatch = len(fs.Requirements()) == matches
+			fieldsMatch = len(reqs) == matches
 		}
 	}
 

@@ -2,7 +2,6 @@ package generic
 
 import (
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -21,6 +20,13 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
+const (
+	labelNormalizedValueExpr = "CASE WHEN REPLACE(LTRIM(REPLACE(value, '0', ' ')), ' ', '0') = '' THEN '0' ELSE REPLACE(LTRIM(REPLACE(value, '0', ' ')), ' ', '0') END"
+	labelNumericValidGuard   = " AND value <> '' AND REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(value, '0', ''), '1', ''), '2', ''), '3', ''), '4', ''), '5', ''), '6', ''), '7', ''), '8', ''), '9', '') = '' AND (LENGTH(" + labelNormalizedValueExpr + ") < 19 OR (LENGTH(" + labelNormalizedValueExpr + ") = 19 AND " + labelNormalizedValueExpr + " <= '9223372036854775807'))"
+	labelGreaterThanPredSQL  = labelNumericValidGuard + " AND (LENGTH(" + labelNormalizedValueExpr + ") > ? OR (LENGTH(" + labelNormalizedValueExpr + ") = ? AND " + labelNormalizedValueExpr + " > ?))"
+	labelLessThanPredSQL     = labelNumericValidGuard + " AND (LENGTH(" + labelNormalizedValueExpr + ") < ? OR (LENGTH(" + labelNormalizedValueExpr + ") = ? AND " + labelNormalizedValueExpr + " < ?))"
+)
+
 var (
 	jsoniterUseNumber   = jsoniter.Config{UseNumber: true}.Froze()
 	unstructuredDecoder = json.NewSerializerWithOptions(
@@ -30,15 +36,6 @@ var (
 		json.SerializerOptions{Yaml: true, Pretty: false, Strict: false},
 	)
 
-	labelsSelect = ` AND %s IN (
-		SELECT kine_id
-		FROM kine_labels
-		WHERE kine_name LIKE ? AND (%s)
-		GROUP BY kine_id
-		HAVING COUNT(kine_id) = ?
-	)
-	`
-
 	fieldsSelect = ` AND %s IN (
 		SELECT kine_id
 		FROM kine_fields
@@ -46,8 +43,6 @@ var (
 		GROUP BY kine_id
 	)
 	`
-
-	paramsRegex = regexp.MustCompile(`\?`)
 )
 
 func mapGet(m map[string]interface{}, path ...string) (interface{}, bool) {
@@ -295,7 +290,7 @@ func renderSelectorsWhere(sql, prefix, labelSelector, fieldSelector string, args
 	return labelsWhere + fieldsWhere, args, nil
 }
 
-func renderLabelSelectorWhere(id, prefix, labelSelector string, args []any, numbered bool) (string, []any, error) {
+func renderLabelSelectorWhere(id, _ string, labelSelector string, args []any, numbered bool) (string, []any, error) {
 	if labelSelector == "" {
 		return "", args, nil
 	}
@@ -310,54 +305,83 @@ func renderLabelSelectorWhere(id, prefix, labelSelector string, args []any, numb
 		return "", args, nil
 	}
 
-	inGen := func(l int) string {
-		return strings.TrimSuffix(strings.Repeat("?,", l), ",")
+	inPlaceholders := func(n int) string {
+		if n <= 1 {
+			return "?"
+		}
+		return strings.Repeat("?,", n-1) + "?"
 	}
 
+	origArgs := args
 	argsN := len(args)
+	args = args[:argsN:argsN]
+	wheres := make([]string, 0, len(reqs))
 
-	args = append(args, prefix)
-
-	wheres := []string{}
 	for _, req := range reqs {
-		valueList := req.Values().List()
+		vals := req.Values().List()
+		negated := false
+		predicate := ""
+
 		switch req.Operator() {
-		case selection.DoesNotExist:
-			wheres = append(wheres, "(kine_id NOT IN (SELECT kine_id FROM kine_labels WHERE kine_name LIKE ? AND name = ? GROUP BY kine_id))")
-			args = append(args, prefix, req.Key())
 		case selection.DoubleEquals, selection.Equals:
-			wheres = append(wheres, "(name = ? AND value = ?)")
-			args = append(args, req.Key(), valueList[0])
+			predicate = " AND value = ?"
+			args = append(args, req.Key(), vals[0])
+		case selection.NotEquals:
+			negated = true
+			predicate = " AND value = ?"
+			args = append(args, req.Key(), vals[0])
 		case selection.In:
-			wheres = append(wheres, "(name = ? AND value IN ("+inGen(len(valueList))+"))")
+			predicate = " AND value IN (" + inPlaceholders(len(vals)) + ")"
 			args = append(args, req.Key())
-			for _, v := range valueList {
+			for _, v := range vals {
 				args = append(args, v)
 			}
-		case selection.NotEquals:
-			wheres = append(wheres, "(name = ? AND value != ?)")
-			args = append(args, req.Key(), valueList[0])
 		case selection.NotIn:
-			wheres = append(wheres, "(name = ? AND value NOT IN ("+inGen(len(valueList))+"))")
+			negated = true
+			predicate = " AND value IN (" + inPlaceholders(len(vals)) + ")"
 			args = append(args, req.Key())
-			for _, v := range valueList {
+			for _, v := range vals {
 				args = append(args, v)
 			}
 		case selection.Exists:
-			wheres = append(wheres, "(name IN (?))")
+			args = append(args, req.Key())
+		case selection.DoesNotExist:
+			negated = true
 			args = append(args, req.Key())
 		case selection.GreaterThan:
-			wheres = append(wheres, "(name = ? AND value > ?)")
-			args = append(args, req.Key(), valueList[0])
+			threshold, err := strconv.ParseInt(vals[0], 10, 64)
+			if err != nil {
+				return "", origArgs, err
+			}
+			if threshold < 0 {
+				predicate = labelNumericValidGuard
+				args = append(args, req.Key())
+			} else {
+				normalized := strconv.FormatInt(threshold, 10)
+				predicate = labelGreaterThanPredSQL
+				args = append(args, req.Key(), len(normalized), len(normalized), normalized)
+			}
 		case selection.LessThan:
-			wheres = append(wheres, "(name = ? AND value < ?)")
-			args = append(args, req.Key(), valueList[0])
+			threshold, err := strconv.ParseInt(vals[0], 10, 64)
+			if err != nil {
+				return "", origArgs, err
+			}
+			if threshold <= 0 {
+				return " AND 1 = 0", origArgs, nil
+			}
+			normalized := strconv.FormatInt(threshold, 10)
+			predicate = labelLessThanPredSQL
+			args = append(args, req.Key(), len(normalized), len(normalized), normalized)
 		}
+
+		exists := "EXISTS"
+		if negated {
+			exists = "NOT EXISTS"
+		}
+		wheres = append(wheres, exists+" (SELECT 1 FROM kine_labels WHERE kine_id = "+id+" AND name = ?"+predicate+")")
 	}
 
-	args = append(args, len(reqs))
-
-	where := fmt.Sprintf(labelsSelect, id, strings.Join(wheres, " OR "))
+	where := " AND " + strings.Join(wheres, " AND ")
 	if numbered {
 		where = replaceParamsToNumbers(where, argsN)
 	}
@@ -381,9 +405,10 @@ func renderFieldSelectorWhere(id, prefix, fieldSelector string, args []any, numb
 
 	fieldReplace := strings.Contains(selectorLookupSQL, "%s")
 	fieldApend := strings.Count(selectorLookupSQL, "?") > 1
+	reqs := selector.Requirements()
 
-	wheres := []string{}
-	for _, req := range selector.Requirements() {
+	wheres := make([]string, 0, len(reqs))
+	for _, req := range reqs {
 		req.Field = strings.ReplaceAll(req.Field, ".", "_")
 
 		sl := selectorLookupSQL
@@ -412,9 +437,21 @@ func renderFieldSelectorWhere(id, prefix, fieldSelector string, args []any, numb
 }
 
 func replaceParamsToNumbers(where string, args int) string {
-	pref := "$"
-	return paramsRegex.ReplaceAllStringFunc(where, func(string) string {
+	if strings.IndexByte(where, '?') == -1 {
+		return where
+	}
+
+	var b strings.Builder
+	b.Grow(len(where) + 16)
+	for i := 0; i < len(where); i++ {
+		if where[i] != '?' {
+			b.WriteByte(where[i])
+			continue
+		}
 		args++
-		return pref + strconv.Itoa(args)
-	})
+		b.WriteByte('$')
+		b.WriteString(strconv.Itoa(args))
+	}
+
+	return b.String()
 }

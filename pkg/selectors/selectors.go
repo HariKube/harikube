@@ -238,13 +238,15 @@ func matches(kv *server.KeyValue, labelSelector, fieldSelector string) bool {
 	}
 
 	if labelSelector != "" {
-		ls, _ := labelSelectorCache.GetOrSet(labelSelector, func() labels.Selector {
-			ls, err := labels.Parse(labelSelector)
+		ls, ok := labelSelectorCache.Get(labelSelector)
+		if !ok {
+			parsed, err := labels.Parse(labelSelector)
 			if err != nil {
-				return labels.Everything()
+				parsed = labels.Everything()
 			}
-			return ls
-		}(), cache.WithExpiration(time.Hour))
+			ls = parsed
+			labelSelectorCache.Set(labelSelector, ls, cache.WithExpiration(time.Hour))
+		}
 
 		if ls != nil && !ls.Empty() && !ls.Matches(labelsSetFromMap(m)) {
 			return false
@@ -252,13 +254,15 @@ func matches(kv *server.KeyValue, labelSelector, fieldSelector string) bool {
 	}
 
 	if fieldSelector != "" {
-		fs, _ := fieldSelectorCache.GetOrSet(fieldSelector, func() fields.Selector {
-			fs, err := fields.ParseSelector(fieldSelector)
+		fs, ok := fieldSelectorCache.Get(fieldSelector)
+		if !ok {
+			parsed, err := fields.ParseSelector(fieldSelector)
 			if err != nil {
-				return fields.Everything()
+				parsed = fields.Everything()
 			}
-			return fs
-		}(), cache.WithExpiration(time.Hour))
+			fs = parsed
+			fieldSelectorCache.Set(fieldSelector, fs, cache.WithExpiration(time.Hour))
+		}
 
 		if fs != nil && !fs.Empty() {
 			set := fieldsSetFromMap(kv.Key, m, kv.Value)
@@ -298,17 +302,33 @@ func FilterKeyValues(kvs []*server.KeyValue, labelSelector, fieldSelector string
 	return out
 }
 
+func eventMatches(e *server.Event, labelSelector, fieldSelector string) bool {
+	if e == nil {
+		return false
+	}
+	// True tombstones (delete or missing KV) should be evaluated via PrevKV when present.
+	if e.PrevKV != nil && (e.Delete || e.KV == nil) {
+		return matches(e.PrevKV, labelSelector, fieldSelector)
+	}
+	// Non-delete events evaluate KV (keeping empty/non-JSON values permissive for raw keys),
+	// and only fall back to a non-empty PrevKV to avoid vacuous matches from placeholders.
+	return matches(e.KV, labelSelector, fieldSelector) || (e.PrevKV != nil && len(e.PrevKV.Value) > 0 && matches(e.PrevKV, labelSelector, fieldSelector))
+}
+
 // FilterEvents returns the events whose KV or PrevKV matches the selectors.
 func FilterEvents(events server.Events, labelSelector, fieldSelector string) server.Events {
 	if emptySelectors(labelSelector, fieldSelector) {
 		return events
 	}
+	if len(events) == 1 {
+		if eventMatches(events[0], labelSelector, fieldSelector) {
+			return events
+		}
+		return nil
+	}
 	out := make(server.Events, 0, len(events))
 	for _, e := range events {
-		if e == nil {
-			continue
-		}
-		if matches(e.KV, labelSelector, fieldSelector) || (e.PrevKV != nil && matches(e.PrevKV, labelSelector, fieldSelector)) {
+		if eventMatches(e, labelSelector, fieldSelector) {
 			out = append(out, e)
 		}
 	}

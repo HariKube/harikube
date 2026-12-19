@@ -6,6 +6,8 @@ import (
 
 	"github.com/k3s-io/kine/pkg/server"
 	"github.com/k3s-io/kine/pkg/util"
+	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/labels"
 )
 
 func TestFilterEventBySelectors(t *testing.T) {
@@ -152,5 +154,59 @@ func registerCRDSelectableFieldForTest(t *testing.T) {
 
 	if err := util.RegisterCustomResourceDefinition(rawCRD); err != nil {
 		t.Fatalf("RegisterCustomResourceDefinition() error = %v", err)
+	}
+}
+
+func TestFilterEventBySelectorsCacheReuse(t *testing.T) {
+	registerCRDSelectableFieldForTest(t)
+
+	const parsedLabelSelector = "cache-parsed-key=expected"
+	const parsedFieldSelector = "metadata.name=mypod-cache-parsed"
+	const seededLabelSelector = "cache-test-key=expected"
+	const seededFieldSelector = "metadata.name=mypod-seeded"
+
+	for _, key := range []string{parsedLabelSelector, seededLabelSelector} {
+		labelSelectorCache.Delete(key)
+		t.Cleanup(func() {
+			labelSelectorCache.Delete(key)
+		})
+	}
+	for _, key := range []string{parsedFieldSelector, seededFieldSelector} {
+		fieldSelectorCache.Delete(key)
+		t.Cleanup(func() {
+			fieldSelectorCache.Delete(key)
+		})
+	}
+
+	parsedKV := &server.KeyValue{
+		Key:   "/registry/pods/default/mypod-cache-parsed",
+		Value: []byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"mypod-cache-parsed","namespace":"default","labels":{"cache-parsed-key":"expected"}}}`),
+	}
+	if got := filterEventBySelectors(parsedKV, parsedLabelSelector, parsedFieldSelector); !got {
+		t.Fatalf("filterEventBySelectors() = %v, want true", got)
+	}
+	if _, ok := labelSelectorCache.Get(parsedLabelSelector); !ok {
+		t.Fatalf("labelSelectorCache.Get(%q) = %v, want true", parsedLabelSelector, ok)
+	}
+	if _, ok := fieldSelectorCache.Get(parsedFieldSelector); !ok {
+		t.Fatalf("fieldSelectorCache.Get(%q) = %v, want true", parsedFieldSelector, ok)
+	}
+
+	labelSeededKV := &server.KeyValue{
+		Key:   "/registry/pods/default/mypod-seeded-label",
+		Value: []byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"mypod-seeded-label","namespace":"default","labels":{"cache-test-key":"expected"}}}`),
+	}
+	labelSelectorCache.Set(seededLabelSelector, labels.Nothing())
+	if got := filterEventBySelectors(labelSeededKV, seededLabelSelector, ""); got {
+		t.Fatalf("filterEventBySelectors() with cached labels.Nothing() = %v, want false", got)
+	}
+
+	fieldSeededKV := &server.KeyValue{
+		Key:   "/registry/pods/default/mypod-seeded",
+		Value: []byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"mypod-seeded","namespace":"default","labels":{"app":"web"}}}`),
+	}
+	fieldSelectorCache.Set(seededFieldSelector, fields.OneTermEqualSelector("metadata.name", "definitely-not-mypod-seeded"))
+	if got := filterEventBySelectors(fieldSeededKV, "", seededFieldSelector); got {
+		t.Fatalf("filterEventBySelectors() with cached field selector override = %v, want false", got)
 	}
 }

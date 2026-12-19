@@ -132,10 +132,24 @@ func (s *SQLLog) WatchSelector(ctx context.Context, key, end string, labelSelect
 	return res
 }
 
+func selectorMatches(event *server.Event, labelSelector, fieldSelector string) bool {
+	if event == nil {
+		return false
+	}
+	// Tombstones (delete or missing KV) should be matched against PrevKV when present.
+	// Non-delete events still evaluate KV (including empty/non-JSON values for raw keys),
+	// and only fall back to PrevKV when it has a non-empty value to avoid vacuous scan placeholders.
+	if event.PrevKV != nil && (event.Delete || event.KV == nil) {
+		return filterEventBySelectors(event.PrevKV, labelSelector, fieldSelector)
+	}
+	return filterEventBySelectors(event.KV, labelSelector, fieldSelector) ||
+		(event.PrevKV != nil && len(event.PrevKV.Value) > 0 && filterEventBySelectors(event.PrevKV, labelSelector, fieldSelector))
+}
+
 func filterSelectors(events server.Events, key, end string, labelSelector, fieldSelector string) (server.Events, bool) {
 	// optimization: do not allocate a new Events slice to filter into if there is only a single entry
 	if len(events) == 1 {
-		if events[0].InRange(key, end) {
+		if events[0].InRange(key, end) && selectorMatches(events[0], labelSelector, fieldSelector) {
 			return events, true
 		}
 		return nil, false
@@ -143,10 +157,8 @@ func filterSelectors(events server.Events, key, end string, labelSelector, field
 
 	filteredEvents := make(server.Events, 0, len(events))
 	for _, event := range events {
-		if event.InRange(key, end) {
-			if filterEventBySelectors(event.KV, labelSelector, fieldSelector) || event.PrevKV != nil && filterEventBySelectors(event.PrevKV, labelSelector, fieldSelector) {
-				filteredEvents = append(filteredEvents, event)
-			}
+		if event.InRange(key, end) && selectorMatches(event, labelSelector, fieldSelector) {
+			filteredEvents = append(filteredEvents, event)
 		}
 	}
 

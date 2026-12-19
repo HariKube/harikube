@@ -3,6 +3,7 @@ package sqlite
 import (
 	"database/sql"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -216,4 +217,67 @@ func TestSetupVacuumDisabledPreservesFileSize(t *testing.T) {
 	}
 
 	t.Logf("No VACUUM: freelist pages before=%d, after=%d", freelistBefore, freelistAfter)
+}
+
+func TestForkSchemaIncludesLabelsKineIDIndex(t *testing.T) {
+	applyForkSchema()
+
+	dbPath := filepath.Join(t.TempDir(), "idx.db")
+	connector, err := newConnector("sqlite3", dbPath+"?"+DefaultParams)
+	if err != nil {
+		t.Fatalf("Failed to create connector: %v", err)
+	}
+
+	db := sql.OpenDB(connector)
+	defer db.Close()
+
+	if err := setup(db, false, false, true); err != nil {
+		t.Fatalf("setup() failed: %v", err)
+	}
+
+	var indexExists bool
+	if err := db.QueryRow(`SELECT EXISTS(
+		SELECT 1
+		FROM sqlite_master
+		WHERE type='index' AND name='kine_labels_id_index'
+	)`).Scan(&indexExists); err != nil {
+		t.Fatalf("failed to check kine_labels_id_index existence: %v", err)
+	}
+	if !indexExists {
+		t.Fatal("expected index kine_labels_id_index to exist")
+	}
+
+	rows, err := db.Query(`EXPLAIN QUERY PLAN
+		SELECT kv.id
+		FROM kine AS kv
+		WHERE EXISTS (
+			SELECT 1
+			FROM kine_labels
+			WHERE kine_id = kv.id
+				AND name = 'app'
+				AND value = 'web'
+		)`)
+	if err != nil {
+		t.Fatalf("failed to run EXPLAIN QUERY PLAN: %v", err)
+	}
+	defer rows.Close()
+
+	usedIndex := false
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatalf("failed to scan query plan row: %v", err)
+		}
+		if strings.Contains(detail, "USING COVERING INDEX kine_labels_id_index") {
+			usedIndex = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("failed to read query plan rows: %v", err)
+	}
+
+	if !usedIndex {
+		t.Fatal("expected EXPLAIN QUERY PLAN to use kine_labels_id_index")
+	}
 }
